@@ -275,13 +275,15 @@ class TestAudioTranscriberToolkit(unittest.TestCase):
             ],
         }
 
+        pulled_models = []
+
         class MockOllama(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
                 return
 
             def do_GET(self):
                 if self.path == "/api/tags":
-                    body = json.dumps({"models": [{"name": "qwen2.5:3b"}]}).encode("utf-8")
+                    body = json.dumps({"models": [{"name": m} for m in pulled_models]}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
@@ -289,7 +291,18 @@ class TestAudioTranscriberToolkit(unittest.TestCase):
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
+                req_data = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/api/pull":
+                    pulled_models.append(req_data.get("name", "qwen2.5:3b"))
+                    ndjson = (
+                        json.dumps({"status": "downloading", "completed": 500_000_000, "total": 1_000_000_000}) + "\n"
+                        + json.dumps({"status": "success"}) + "\n"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.end_headers()
+                    self.wfile.write(ndjson)
+                    return
                 resp_obj = {"message": {"content": "```json\n" + json.dumps(mock_payload) + "\n```"}}
                 body = json.dumps(resp_obj).encode("utf-8")
                 self.send_response(200)
@@ -311,6 +324,7 @@ class TestAudioTranscriberToolkit(unittest.TestCase):
                 log_fn=lambda _: None,
             )
             report = summarizer.synthesize("design_review.mp4", segments, duration_sec=30.0)
+            self.assertIn("qwen2.5:3b", pulled_models)
             self.assertIsNotNone(report)
             self.assertEqual(report.report_title, "System Architecture & Signal Processing Executive Review")
             self.assertEqual(len(report.executive_summary_paragraphs), 2)

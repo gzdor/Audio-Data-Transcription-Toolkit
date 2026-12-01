@@ -727,12 +727,13 @@ WEB_HTML = r"""<!DOCTYPE html>
   let queuedFiles = [];
   let latestResults = [];
   let selectedModel = "base.en";
-  let selectedLlmBackend = "auto";
+  let selectedLlmBackend = "ollama";
   let selectedLlmModel = "qwen2.5:3b";
   let llmInfoCache = { ollama_online: false, lmstudio_online: false, pulled_models: {}, catalog: [] };
   let lastLogCount = 0;
   let lastResultsSig = "";
   let lastModelsSig = "";
+  let lastLlmSig = "";
 
   async function apiFetch(url, options = {}) {
     const headers = Object.assign({ "X-ADTT-Token": API_TOKEN }, options.headers || {});
@@ -846,7 +847,10 @@ WEB_HTML = r"""<!DOCTYPE html>
     renderModels(modelCatalogCache, modelCachedMap, true);
   }
 
-  function renderLlmOptions() {
+  function renderLlmOptions(force = false) {
+    const sig = JSON.stringify({ selectedLlmBackend, selectedLlmModel, llmInfoCache });
+    if (!force && sig === lastLlmSig) return;
+    lastLlmSig = sig;
     const grid = document.getElementById("llm-grid");
     const pulled = llmInfoCache.pulled_models || {};
     const options = [
@@ -857,8 +861,10 @@ WEB_HTML = r"""<!DOCTYPE html>
         label: m.label,
         sub: `${m.size} • ${m.speed}`,
         ready: llmInfoCache.ollama_online && Boolean(pulled[m.id]),
-        badge: pulled[m.id] ? "Pulled" : "",
-        hint: pulled[m.id] ? `Ready locally in Ollama (${m.desc})` : `Run: ${m.pull_cmd}`,
+        badge: pulled[m.id] ? "Pulled" : "Auto-Pull",
+        hint: pulled[m.id]
+          ? `Ready locally in Ollama (${m.desc})`
+          : `Auto-starts Ollama (installs via winget/brew if needed) & pulls '${m.id}' on first Start Transcription.`,
       })),
       {
         key: "lmstudio|",
@@ -1164,6 +1170,10 @@ WEB_HTML = r"""<!DOCTYPE html>
         modelCachedMap = s.cached_models;
         renderModels(modelCatalogCache, modelCachedMap, false);
       }
+      if (s.local_llms) {
+        llmInfoCache = s.local_llms;
+        renderLlmOptions(false);
+      }
     } catch (_) {}
     setTimeout(pollStatus, 700);
   }
@@ -1205,6 +1215,7 @@ def create_web_server(
         ],
         "results": [],
         "cached_models": _detect_cached_models(),
+        "local_llms": probe_local_llm_backends(timeout_sec=0.4),
     }
     allowed_read_paths: Set[str] = set()
     allowed_open_paths: Set[str] = set()
@@ -1310,6 +1321,7 @@ def create_web_server(
                         "logs": list(state["logs"]),
                         "results": [dict(r) for r in state["results"]],
                         "cached_models": dict(state["cached_models"]),
+                        "local_llms": dict(state["local_llms"]),
                     }
                 self._send_json(snap)
             else:
@@ -1505,6 +1517,7 @@ def create_web_server(
                             allowed_open_paths.update(new_open)
                             state["results"] = formatted_results
                             state["cached_models"] = _detect_cached_models()
+                            state["local_llms"] = probe_local_llm_backends(timeout_sec=0.4)
                             if len(formatted_results) == 0:
                                 state["pct"] = 0.0
                                 state["status"] = "Failed (0 files completed — see console log)"

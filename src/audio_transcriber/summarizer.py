@@ -14,7 +14,10 @@ enforces loopback-only connections so no audio or transcript ever leaves the use
 
 import json
 import os
+import platform
 import re
+import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -81,6 +84,7 @@ class LLMConfig:
     timeout_sec: int = 300
     temperature: float = 0.2
     max_single_pass_chars: int = 32000
+    auto_install_and_pull: bool = True  # Auto-install Ollama (winget/brew), start daemon, and pull model on demand
 
 
 @dataclass
@@ -151,6 +155,186 @@ def probe_local_llm_backends(timeout_sec: float = 0.5) -> Dict[str, Any]:
         "pulled_models": pulled_map,
         "catalog": LOCAL_LLM_CATALOG,
     }
+
+
+def _find_ollama_executable() -> Optional[str]:
+    """Locate the `ollama` CLI binary across Windows, macOS, and Linux."""
+    found = shutil.which("ollama")
+    if found:
+        return found
+    sys_name = platform.system()
+    candidates: List[str] = []
+    if sys_name == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        candidates = [
+            os.path.join(local_app, "Programs", "Ollama", "ollama.exe"),
+            os.path.join(local_app, "Ollama", "ollama.exe"),
+            r"C:\Program Files\Ollama\ollama.exe",
+        ]
+    elif sys_name == "Darwin":
+        candidates = [
+            "/usr/local/bin/ollama",
+            "/opt/homebrew/bin/ollama",
+            "/Applications/Ollama.app/Contents/Resources/ollama",
+        ]
+    else:
+        candidates = ["/usr/local/bin/ollama", "/usr/bin/ollama", os.path.expanduser("~/.local/bin/ollama")]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def _query_ollama_tags(base_url: str, timeout_sec: float = 1.0) -> Optional[List[str]]:
+    """Return list of installed Ollama model names if server responds, else None."""
+    try:
+        req = urllib.request.Request(f"{base_url}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+    except Exception:
+        return None
+
+
+def ensure_ollama_server_running(
+    base_url: str = "http://127.0.0.1:11434",
+    auto_install: bool = True,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Optional[List[str]]:
+    """
+    Ensure the local Ollama daemon is running on `base_url`.
+    1. If already responding on `/api/tags`, returns installed models immediately.
+    2. If `ollama` binary is installed, spawns `ollama serve` detached and waits up to 15s.
+    3. If `ollama` is not installed and `auto_install=True`, attempts per-user install via
+       `winget` (Windows, no admin required) or `brew` (macOS), then starts `ollama serve`.
+    """
+    log = log_fn or (lambda m: print(m, flush=True))
+    url = _validate_local_url(base_url)
+
+    existing = _query_ollama_tags(url, timeout_sec=0.8)
+    if existing is not None:
+        return existing
+
+    ollama_bin = _find_ollama_executable()
+    if not ollama_bin and auto_install:
+        sys_name = platform.system()
+        if sys_name == "Windows" and shutil.which("winget"):
+            log("[Summary] Ollama not found locally. Installing Ollama (per-user via winget, no admin required)...")
+            try:
+                proc = subprocess.run(
+                    [
+                        "winget", "install", "--id", "Ollama.Ollama", "-e",
+                        "--silent", "--accept-source-agreements", "--accept-package-agreements",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                if proc.returncode == 0:
+                    log("[Summary] Ollama installed successfully via winget.")
+                else:
+                    log(f"[Summary] winget install exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
+            except Exception as e:
+                log(f"[Summary] Automatic Ollama install failed ({e}). Download manually from https://ollama.com/download")
+            ollama_bin = _find_ollama_executable()
+        elif sys_name == "Darwin" and shutil.which("brew"):
+            log("[Summary] Ollama not found locally. Installing Ollama via Homebrew...")
+            try:
+                subprocess.run(["brew", "install", "ollama"], capture_output=True, text=True, timeout=300)
+            except Exception as e:
+                log(f"[Summary] Homebrew install failed ({e}). Download manually from https://ollama.com/download")
+            ollama_bin = _find_ollama_executable()
+
+    if not ollama_bin:
+        log(
+            "[Summary] Ollama executable not found. Install Ollama from https://ollama.com/download "
+            "or run install-offline-llms.bat to enable 100% offline Executive Summary synthesis."
+        )
+        return None
+
+    log(f"[Summary] Starting local Ollama daemon ({ollama_bin} serve)...")
+    try:
+        kwargs: Dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+        }
+        if platform.system() == "Windows":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+                | getattr(subprocess, "DETACHED_PROCESS", 0x008)
+            )
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([ollama_bin, "serve"], **kwargs)
+    except Exception as e:
+        log(f"[Summary] Could not launch Ollama daemon: {e}")
+        return None
+
+    for _ in range(30):
+        time.sleep(0.5)
+        tags = _query_ollama_tags(url, timeout_sec=0.8)
+        if tags is not None:
+            log("[Summary] Local Ollama daemon is online.")
+            return tags
+
+    log("[Summary] Timed out waiting for local Ollama daemon to start on 127.0.0.1:11434.")
+    return None
+
+
+def pull_ollama_model(
+    base_url: str,
+    model: str,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """
+    Pull an Ollama model via streaming POST /api/pull with live MB / % progress logging.
+    Returns True if pulled successfully, False otherwise.
+    """
+    log = log_fn or (lambda m: print(m, flush=True))
+    url = _validate_local_url(base_url)
+    log(f"[Summary] First-time offline download: pulling Ollama model '{model}' (cached locally for future runs)...")
+    req = urllib.request.Request(
+        f"{url}/api/pull",
+        data=json.dumps({"name": model, "stream": True}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    last_pct = -10.0
+    last_t = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    evt = json.loads(line)
+                except Exception:
+                    continue
+                if evt.get("error"):
+                    log(f"[Summary] Ollama pull error for '{model}': {evt['error']}")
+                    return False
+                status = str(evt.get("status") or "")
+                total = float(evt.get("total") or 0)
+                completed = float(evt.get("completed") or 0)
+                now = time.perf_counter()
+                if total > 0:
+                    pct = 100.0 * completed / total
+                    if (pct - last_pct) >= 5.0 or (now - last_t) >= 4.0 or pct >= 99.9:
+                        log(
+                            f"[Summary] Pulling '{model}': {pct:5.1f}% "
+                            f"({completed / 1048576.0:,.1f} / {total / 1048576.0:,.1f} MB)"
+                        )
+                        last_pct = pct
+                        last_t = now
+                elif status in ("verifying sha256 digest", "writing manifest", "success"):
+                    log(f"[Summary] Pulling '{model}': {status}...")
+        log(f"[Summary] Model '{model}' pulled and cached locally.")
+        return True
+    except Exception as e:
+        log(f"[Summary] Failed to pull Ollama model '{model}': {e}")
+        return False
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -271,6 +455,8 @@ class ExecutiveSummarizer:
     def _resolve_endpoint(self) -> Tuple[str, str, str]:
         """
         Resolve (backend_kind, base_url, model_name).
+        If backend is "ollama" (or "auto" with auto_install_and_pull enabled), automatically
+        starts Ollama (installing via winget/brew if needed) and pulls the selected model on first use.
         Returns ("none", "", "") if no local offline LLM backend is available.
         """
         backend = (self.config.backend or "auto").strip().lower()
@@ -279,39 +465,62 @@ class ExecutiveSummarizer:
 
         probe = probe_local_llm_backends(timeout_sec=0.6)
 
-        if backend == "ollama" or (backend == "auto" and probe["ollama_online"]):
-            url = _validate_local_url(self.config.base_url or "http://127.0.0.1:11434")
-            model = (self.config.model or "").strip()
-            installed = probe["ollama_models"]
-            if not probe["ollama_online"] and backend == "auto":
-                return "none", "", ""
-            if installed:
-                # Match requested model, else prefer qwen2.5:7b -> qwen2.5:3b -> llama3.2:3b -> first installed
-                if model and any(m.lower() == model.lower() or m.lower().startswith(model.lower()) for m in installed):
-                    chosen = next(
-                        m for m in installed if m.lower() == model.lower() or m.lower().startswith(model.lower())
-                    )
-                elif backend == "ollama" and model:
-                    chosen = model
-                else:
-                    chosen = next(
-                        (
-                            m
-                            for pref in ("qwen2.5:7b", "qwen2.5:3b", "llama3.2:3b", "llama3.2")
-                            for m in installed
-                            if m.lower().startswith(pref)
-                        ),
-                        installed[0],
-                    )
-            else:
-                chosen = model or "qwen2.5:3b"
-            return "ollama", url, chosen
-
-        if backend == "lmstudio" or (backend == "auto" and probe["lmstudio_online"]):
+        if backend == "lmstudio" or (backend == "auto" and probe["lmstudio_online"] and not probe["ollama_online"]):
             url = _validate_local_url(self.config.base_url or "http://127.0.0.1:1234")
             installed = probe["lmstudio_models"]
             model = (self.config.model or "").strip() or (installed[0] if installed else "local-model")
             return "lmstudio", url, model
+
+        if backend in ("ollama", "auto"):
+            url = _validate_local_url(self.config.base_url or "http://127.0.0.1:11434")
+            installed = _query_ollama_tags(url, timeout_sec=0.8)
+
+            # Auto-start (and optionally install) local Ollama if user selected Ollama or auto
+            if installed is None and self.config.auto_install_and_pull:
+                installed = ensure_ollama_server_running(
+                    base_url=url,
+                    auto_install=(backend == "ollama"),
+                    log_fn=self.log_fn,
+                )
+
+            if installed is None:
+                return "none", "", ""
+
+            requested = (self.config.model or "").strip() or "qwen2.5:3b"
+
+            def _match_installed(req_name: str, tags: List[str]) -> Optional[str]:
+                rl = req_name.lower()
+                for m in tags:
+                    ml = m.lower()
+                    if ml == rl or ml.startswith(rl):
+                        return m
+                    if rl == "llama3.2:3b" and ml in ("llama3.2:latest", "llama3.2"):
+                        return m
+                    if rl == "qwen2.5:7b" and ml == "qwen2.5:latest":
+                        return m
+                return None
+
+            matched = _match_installed(requested, installed)
+            if matched:
+                return "ollama", url, matched
+
+            # If user explicitly requested an Ollama model that isn't pulled yet, pull it automatically!
+            if self.config.auto_install_and_pull and (backend == "ollama" or not installed):
+                if pull_ollama_model(url, requested, log_fn=self.log_fn):
+                    return "ollama", url, requested
+
+            if installed:
+                chosen = next(
+                    (
+                        m
+                        for pref in ("qwen2.5:7b", "qwen2.5:3b", "llama3.2:3b", "llama3.2")
+                        for m in installed
+                        if m.lower().startswith(pref)
+                    ),
+                    installed[0],
+                )
+                return "ollama", url, chosen
+            return "none", "", ""
 
         return "none", "", ""
 
