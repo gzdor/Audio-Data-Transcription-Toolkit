@@ -862,7 +862,7 @@ class TranscriberEngine:
 
         if docx_path:
             t_d0 = time.perf_counter()
-            build_auto_docx_report(
+            docx_path = build_auto_docx_report(
                 output_docx_path=docx_path,
                 audio_path=audio_abs,
                 segments=cleaned_segments,

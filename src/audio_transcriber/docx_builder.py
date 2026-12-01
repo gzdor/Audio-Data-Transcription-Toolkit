@@ -223,11 +223,19 @@ class MeetingReportBuilder:
         self.doc.add_paragraph().paragraph_format.space_after = Pt(4)
         return tbl
 
-    def save(self, output_path: str):
+    def save(self, output_path: str) -> str:
         parent = os.path.dirname(os.path.abspath(output_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        self.doc.save(output_path)
+        try:
+            self.doc.save(output_path)
+            return output_path
+        except PermissionError:
+            # Target .docx is locked (e.g., currently open in Microsoft Word) -> save timestamped copy
+            stem, ext = os.path.splitext(output_path)
+            fallback = f"{stem}-{datetime.now().strftime('%Y%m%d-%H%M%S')}{ext}"
+            self.doc.save(fallback)
+            return fallback
 
 
 def build_auto_docx_report(
@@ -379,8 +387,7 @@ def build_auto_docx_report(
                 t_str = f"[{sec_to_hms(block['start'])} – {sec_to_hms(block['end'])}] {block['speaker']}: "
                 builder.add_bullet(" ".join(block["texts"]), bold_prefix=t_str)
 
-        builder.save(output_docx_path)
-        return output_docx_path
+        return builder.save(output_docx_path)
 
     # ==========================================================================
     # MODE B: Honest No-LLM Fallback (Time-Indexed Transcript Report)
@@ -428,5 +435,4 @@ def build_auto_docx_report(
         font_size_pt=8.5,
     )
 
-    builder.save(output_docx_path)
-    return output_docx_path
+    return builder.save(output_docx_path)

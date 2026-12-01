@@ -636,6 +636,9 @@ class ExecutiveSummarizer:
     ) -> str:
         if backend_kind == "ollama":
             endpoint = f"{base_url}/api/chat"
+            # Size KV cache tightly to prompt length so CPU laptops avoid 3+ GB KV allocation overhead
+            est_prompt_tokens = (len(system_prompt) + len(user_prompt)) // 3
+            num_ctx = 4096 if est_prompt_tokens < 2200 else (8192 if est_prompt_tokens < 5800 else 16384)
             payload = {
                 "model": model,
                 "messages": [
@@ -643,10 +646,11 @@ class ExecutiveSummarizer:
                     {"role": "user", "content": user_prompt},
                 ],
                 "format": "json",
-                "stream": False,
+                "stream": True,
                 "options": {
                     "temperature": self.config.temperature,
-                    "num_ctx": 16384,
+                    "num_ctx": num_ctx,
+                    "num_predict": 1600,
                 },
             }
             req = urllib.request.Request(
@@ -655,9 +659,31 @@ class ExecutiveSummarizer:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
+            chunks_out: List[str] = []
+            tok_count = 0
+            t_gen0 = time.perf_counter()
+            last_upd = t_gen0
             with urllib.request.urlopen(req, timeout=self.config.timeout_sec) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-                return str(body.get("message", {}).get("content", ""))
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    evt = json.loads(line)
+                    piece = str(evt.get("message", {}).get("content", ""))
+                    if piece:
+                        chunks_out.append(piece)
+                        tok_count += 1
+                    now = time.perf_counter()
+                    if (now - last_upd) >= 2.0 and tok_count > 0:
+                        el = max(now - t_gen0, 1e-4)
+                        tps = tok_count / el
+                        est_pct = min(92.0, 72.0 + 20.0 * (tok_count / 900.0))
+                        self._report_progress(
+                            est_pct,
+                            f"Synthesizing via ollama:{model} — {tok_count} tokens ({tps:.1f} tok/s)...",
+                        )
+                        last_upd = now
+            return "".join(chunks_out)
 
         if backend_kind == "lmstudio":
             endpoint = f"{base_url}/v1/chat/completions"
