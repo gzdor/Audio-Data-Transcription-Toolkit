@@ -284,11 +284,13 @@ def ensure_ollama_server_running(
     base_url: str = "http://127.0.0.1:11434",
     auto_install: bool = True,
     log_fn: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> Optional[List[str]]:
     """
     Ensure the local Ollama daemon is running on `base_url`.
     1. If already responding on `/api/tags`, returns installed models immediately.
-    2. If `ollama` binary is installed, spawns `ollama serve` detached and waits up to 15s.
+    2. If `ollama` binary is installed, spawns `ollama serve` detached and waits up to 90s
+       (accommodating first-launch Windows Defender / SmartScreen scan of ollama.exe).
     3. If `ollama` is not installed and `auto_install=True`, downloads the official portable
        Ollama ZIP on Windows (live MB/% progress, zero admin/winget hang) or installs via
        Homebrew on macOS, then starts `ollama serve`.
@@ -304,9 +306,13 @@ def ensure_ollama_server_running(
     if not ollama_bin and auto_install:
         sys_name = platform.system()
         if sys_name == "Windows":
+            if progress_cb:
+                progress_cb(5.0, "Downloading portable Ollama runtime (~1.6 GB, one-time)...")
             ollama_bin = _install_ollama_portable_windows(log)
         elif sys_name == "Darwin" and shutil.which("brew"):
             log("[Summary] Ollama not found locally. Installing Ollama via Homebrew...")
+            if progress_cb:
+                progress_cb(5.0, "Installing Ollama via Homebrew...")
             try:
                 subprocess.run(["brew", "install", "ollama"], capture_output=True, text=True, timeout=600)
             except Exception as e:
@@ -321,6 +327,8 @@ def ensure_ollama_server_running(
         return None
 
     log(f"[Summary] Starting local Ollama daemon ({ollama_bin} serve)...")
+    if progress_cb:
+        progress_cb(12.0, "Starting local Ollama daemon (127.0.0.1:11434)...")
     try:
         kwargs: Dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
@@ -339,14 +347,23 @@ def ensure_ollama_server_running(
         log(f"[Summary] Could not launch Ollama daemon: {e}")
         return None
 
-    for _ in range(30):
-        time.sleep(0.5)
+    t_wait0 = time.perf_counter()
+    last_wait_log = t_wait0
+    while (time.perf_counter() - t_wait0) < 90.0:
+        time.sleep(0.75)
         tags = _query_ollama_tags(url, timeout_sec=0.8)
         if tags is not None:
-            log("[Summary] Local Ollama daemon is online.")
+            log(f"[Summary] Local Ollama daemon is online ({time.perf_counter() - t_wait0:.1f}s).")
             return tags
+        now = time.perf_counter()
+        if (now - last_wait_log) >= 10.0:
+            el = now - t_wait0
+            log(f"[Summary] Waiting for local Ollama daemon first-time startup ({el:.0f}s / 90s)...")
+            if progress_cb:
+                progress_cb(15.0, f"Starting local Ollama daemon ({el:.0f}s)...")
+            last_wait_log = now
 
-    log("[Summary] Timed out waiting for local Ollama daemon to start on 127.0.0.1:11434.")
+    log("[Summary] Timed out after 90s waiting for local Ollama daemon to start on 127.0.0.1:11434.")
     return None
 
 
@@ -354,6 +371,7 @@ def pull_ollama_model(
     base_url: str,
     model: str,
     log_fn: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> bool:
     """
     Pull an Ollama model via streaming POST /api/pull with live MB / % progress logging.
@@ -362,6 +380,8 @@ def pull_ollama_model(
     log = log_fn or (lambda m: print(m, flush=True))
     url = _validate_local_url(base_url)
     log(f"[Summary] First-time offline download: pulling Ollama model '{model}' (cached locally for future runs)...")
+    if progress_cb:
+        progress_cb(18.0, f"Pulling offline LLM '{model}' (first-time download)...")
     req = urllib.request.Request(
         f"{url}/api/pull",
         data=json.dumps({"name": model, "stream": True}).encode("utf-8"),
@@ -390,14 +410,18 @@ def pull_ollama_model(
                 if total > 0:
                     pct = 100.0 * completed / total
                     if (pct - last_pct) >= 5.0 or (now - last_t) >= 4.0 or pct >= 99.9:
-                        log(
-                            f"[Summary] Pulling '{model}': {pct:5.1f}% "
-                            f"({completed / 1048576.0:,.1f} / {total / 1048576.0:,.1f} MB)"
-                        )
+                        mb_c = completed / 1048576.0
+                        mb_t = total / 1048576.0
+                        log(f"[Summary] Pulling '{model}': {pct:5.1f}% ({mb_c:,.1f} / {mb_t:,.1f} MB)")
+                        if progress_cb:
+                            # Map pull 0..100% into report bar 18..68%
+                            progress_cb(18.0 + 0.50 * pct, f"Pulling '{model}': {pct:.0f}% ({mb_c:,.0f}/{mb_t:,.0f} MB)")
                         last_pct = pct
                         last_t = now
                 elif status in ("verifying sha256 digest", "writing manifest", "success"):
                     log(f"[Summary] Pulling '{model}': {status}...")
+                    if progress_cb:
+                        progress_cb(68.0, f"Finalizing '{model}' ({status})...")
         log(f"[Summary] Model '{model}' pulled and cached locally.")
         return True
     except Exception as e:
@@ -516,15 +540,24 @@ class ExecutiveSummarizer:
         self,
         config: Optional[LLMConfig] = None,
         log_fn: Optional[Callable[[str], None]] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
     ):
         self.config = config or LLMConfig()
         self.log_fn = log_fn or (lambda m: print(m, flush=True))
+        self.progress_cb = progress_cb
+
+    def _report_progress(self, pct: float, msg: str):
+        if self.progress_cb:
+            try:
+                self.progress_cb(pct, msg)
+            except Exception:
+                pass
 
     def _resolve_endpoint(self) -> Tuple[str, str, str]:
         """
         Resolve (backend_kind, base_url, model_name).
         If backend is "ollama" (or "auto" with auto_install_and_pull enabled), automatically
-        starts Ollama (installing via winget/brew if needed) and pulls the selected model on first use.
+        starts Ollama (installing portable ZIP if needed) and pulls the selected model on first use.
         Returns ("none", "", "") if no local offline LLM backend is available.
         """
         backend = (self.config.backend or "auto").strip().lower()
@@ -549,6 +582,7 @@ class ExecutiveSummarizer:
                     base_url=url,
                     auto_install=(backend == "ollama"),
                     log_fn=self.log_fn,
+                    progress_cb=self.progress_cb,
                 )
 
             if installed is None:
@@ -574,7 +608,7 @@ class ExecutiveSummarizer:
 
             # If user explicitly requested an Ollama model that isn't pulled yet, pull it automatically!
             if self.config.auto_install_and_pull and (backend == "ollama" or not installed):
-                if pull_ollama_model(url, requested, log_fn=self.log_fn):
+                if pull_ollama_model(url, requested, log_fn=self.log_fn, progress_cb=self.progress_cb):
                     return "ollama", url, requested
 
             if installed:
@@ -782,6 +816,7 @@ class ExecutiveSummarizer:
 
         try:
             if len(ts_transcript) <= self.config.max_single_pass_chars:
+                self._report_progress(72.0, f"Synthesizing Executive Summary via {backend_label}...")
                 self.log_fn(
                     f"[Summary] Synthesizing Executive Summary offline via {backend_label} "
                     f"(single-pass, {len(ts_transcript):,} chars)..."
@@ -800,11 +835,16 @@ class ExecutiveSummarizer:
                 )
                 chunk_notes: List[str] = []
                 for idx, ch in enumerate(chunks, 1):
+                    self._report_progress(
+                        70.0 + (18.0 * idx / max(1, len(chunks))),
+                        f"Synthesizing chunk {idx}/{len(chunks)} via {backend_label}...",
+                    )
                     self.log_fn(f"[Summary]   Map chunk {idx}/{len(chunks)}...")
                     ch_prompt = f"Recording: {audio_filename} | Chunk {idx}/{len(chunks)}\n\n{ch}"
                     ch_raw = self._call_local_llm(backend_kind, base_url, model, MAP_CHUNK_SYSTEM_PROMPT, ch_prompt)
                     chunk_notes.append(_strip_json_fences(ch_raw))
 
+                self._report_progress(90.0, f"Merging unified Executive Summary via {backend_label}...")
                 self.log_fn("[Summary]   Reduce phase: merging chunk analyses into unified Executive Summary...")
                 reduce_prompt = (
                     f"Recording File: {audio_filename}\n"
@@ -817,6 +857,7 @@ class ExecutiveSummarizer:
 
             elapsed = time.perf_counter() - t0
             report = self._parse_report_json(raw, audio_filename, backend_label, elapsed)
+            self._report_progress(94.0, f"Executive Summary synthesized ({elapsed:.1f}s); rendering Word .docx...")
             self.log_fn(
                 f"[Summary] Executive Summary synthesized in {elapsed:.2f}s via {backend_label} "
                 f"({len(report.thematic_sections)} topics, {len(report.key_facts_and_entities)} key facts, "

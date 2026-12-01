@@ -685,6 +685,15 @@ WEB_HTML = r"""<!DOCTYPE html>
         <div class="prog-track">
           <div class="prog-fill" id="prog-fill"></div>
         </div>
+        <div id="report-bar-wrap" style="margin-top:10px; opacity:0.55; transition:opacity 0.25s ease;">
+          <div class="prog-header" style="font-size:12px;">
+            <span id="report-status-text">Report Generation: Waiting for transcription to complete…</span>
+            <span id="report-pct-text">0%</span>
+          </div>
+          <div class="prog-track" style="height:8px;">
+            <div class="prog-fill" id="report-prog-fill" style="background:linear-gradient(90deg, #10b981, #06b6d4);"></div>
+          </div>
+        </div>
       </div>
     </div>
   </section>
@@ -1158,6 +1167,19 @@ WEB_HTML = r"""<!DOCTYPE html>
         fill.style.width = `${Math.min(100, Math.max(0, s.pct))}%`;
       }
 
+      const repWrap = document.getElementById("report-bar-wrap");
+      const repFill = document.getElementById("report-prog-fill");
+      const repPct = Number(s.report_pct || 0);
+      document.getElementById("report-status-text").textContent = s.report_status || "Report Generation: Waiting for transcription to complete…";
+      document.getElementById("report-pct-text").textContent = `${Math.round(repPct)}%`;
+      repWrap.style.opacity = (s.report_active || repPct > 0) ? "1" : "0.5";
+      if (s.report_active && repPct >= 70 && repPct < 94) {
+        repFill.classList.add("indeterminate");
+      } else {
+        repFill.classList.remove("indeterminate");
+        repFill.style.width = `${Math.min(100, Math.max(0, repPct))}%`;
+      }
+
       if (s.logs.length !== lastLogCount) {
         const box = document.getElementById("console-box");
         box.innerHTML = s.logs.map(formatLogLine).join("");
@@ -1208,6 +1230,9 @@ def create_web_server(
         "running": False,
         "pct": 0.0,
         "status": "Ready — add recordings and click Start Transcription",
+        "report_active": False,
+        "report_pct": 0.0,
+        "report_status": "Report Generation: Waiting for transcription to complete…",
         "logs": [
             f"[Hardware] {hw.summary_line()}",
             "[System] Supported formats: WAV (16/24-bit & 32-bit float), MP3, MP4, M4A, AAC, FLAC, OGG, OPUS, WMA, MKV, MOV, WEBM, AVI.",
@@ -1318,6 +1343,9 @@ def create_web_server(
                         "running": state["running"],
                         "pct": state["pct"],
                         "status": state["status"],
+                        "report_active": state["report_active"],
+                        "report_pct": state["report_pct"],
+                        "report_status": state["report_status"],
                         "logs": list(state["logs"]),
                         "results": [dict(r) for r in state["results"]],
                         "cached_models": dict(state["cached_models"]),
@@ -1441,6 +1469,9 @@ def create_web_server(
                     state["running"] = True
                     state["pct"] = 0.0
                     state["status"] = f"Initializing Whisper model '{cfg.get('model_size', 'base.en')}'..."
+                    state["report_active"] = False
+                    state["report_pct"] = 0.0
+                    state["report_status"] = "Report Generation: Waiting for transcription to complete…"
                     state["results"] = []
                     state["logs"].append("=" * 84)
 
@@ -1472,6 +1503,12 @@ def create_web_server(
                                 state["pct"] = round(pct, 1)
                                 state["status"] = f"File {f_idx}/{tot} ({pct:.1f}%){detail}"
 
+                        def _report_prog(f_idx: int, tot: int, r_pct: float, msg: str):
+                            with lock:
+                                state["report_active"] = r_pct < 100.0
+                                state["report_pct"] = round(r_pct, 1)
+                                state["report_status"] = f"Report Generation (File {f_idx}/{tot}): {msg}"
+
                         summary = engine.transcribe_batch(
                             inputs=inputs,
                             output_dir=cfg.get("output_dir") or None,
@@ -1481,6 +1518,7 @@ def create_web_server(
                             generate_srt=bool(cfg.get("generate_srt", False)),
                             generate_json=bool(cfg.get("generate_json", True)),
                             progress_callback=_prog,
+                            report_progress_callback=_report_prog,
                         )
 
                         from .postprocess import sec_to_hms
@@ -1518,9 +1556,12 @@ def create_web_server(
                             state["results"] = formatted_results
                             state["cached_models"] = _detect_cached_models()
                             state["local_llms"] = probe_local_llm_backends(timeout_sec=0.4)
+                            state["report_active"] = False
                             if len(formatted_results) == 0:
                                 state["pct"] = 0.0
                                 state["status"] = "Failed (0 files completed — see console log)"
+                                state["report_pct"] = 0.0
+                                state["report_status"] = "Report Generation: Skipped (no files transcribed)"
                             else:
                                 state["pct"] = 100.0
                                 state["status"] = f"Completed {len(formatted_results)} file(s) at {summary.overall_speedup_x_rt:.1f}x Real-Time!"
@@ -1529,6 +1570,7 @@ def create_web_server(
                         _log(f"[ERROR] {e}")
                         with lock:
                             state["status"] = f"Error: {e}"
+                            state["report_active"] = False
                             state["running"] = False
 
                 threading.Thread(target=_worker, daemon=True).start()

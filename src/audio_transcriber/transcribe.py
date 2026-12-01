@@ -609,6 +609,7 @@ class TranscriberEngine:
         section_speaker_fn: Optional[Callable[[float, str], Tuple[str, str]]] = None,
         predecoded: Optional[Tuple[np.ndarray, MediaProbeInfo, float, float, int]] = None,
         progress_callback: Optional[Callable[[float, str], None]] = None,
+        report_progress_callback: Optional[Callable[[float, str], None]] = None,
     ) -> FileTranscriptionResult:
         """
         Transcribe a single audio or video file with full stage timing breakdown and multi-worker acceleration.
@@ -816,12 +817,21 @@ class TranscriberEngine:
             + deliverables_sec
         )
 
+        if progress_callback:
+            progress_callback(1.0, f"Transcription complete ({word_count:,} words)")
+
         executive_summary = None
         summarize_sec = 0.0
         prompt_md_path: Optional[str] = None
         if docx_path and cleaned_segments:
+            if report_progress_callback:
+                report_progress_callback(5.0, f"Starting Executive Summary report generation for {os.path.basename(audio_abs)}...")
             t_sum0 = time.perf_counter()
-            summarizer = ExecutiveSummarizer(config=self.llm_config, log_fn=self._log)
+            summarizer = ExecutiveSummarizer(
+                config=self.llm_config,
+                log_fn=self._log,
+                progress_cb=report_progress_callback,
+            )
             executive_summary = summarizer.synthesize(
                 audio_filename=os.path.basename(audio_abs),
                 segments=cleaned_segments,
@@ -832,6 +842,8 @@ class TranscriberEngine:
                 prompt_md_path = os.path.join(base_dir, f"{stem_name}-Executive-Summary-Prompt.md")
                 with open(prompt_md_path, "w", encoding="utf-8") as pf:
                     pf.write(build_manual_prompt_markdown(os.path.basename(audio_abs), cleaned_segments))
+                if report_progress_callback:
+                    report_progress_callback(92.0, "No local LLM active — writing Time-Indexed Transcript .docx...")
 
         timings = StageTimings(
             file_size_mb=file_size_mb,
@@ -865,6 +877,14 @@ class TranscriberEngine:
             extra_docx_sec = time.perf_counter() - t_d0
             timings.deliverables_sec += extra_docx_sec
             timings.total_wall_sec += extra_docx_sec
+            if report_progress_callback:
+                if executive_summary is not None:
+                    report_progress_callback(
+                        100.0,
+                        f"Executive Summary .docx ready ({executive_summary.llm_backend_used} • {summarize_sec:.1f}s)",
+                    )
+                else:
+                    report_progress_callback(100.0, "Time-Indexed Transcript .docx saved (no local LLM active)")
 
         if json_path:
             export_json_result(
@@ -908,6 +928,7 @@ class TranscriberEngine:
         generate_json: bool = False,
         telemetry_json_path: Optional[str] = None,
         progress_callback: Optional[Callable[[int, int, float, str], None]] = None,
+        report_progress_callback: Optional[Callable[[int, int, float, str], None]] = None,
     ) -> BatchTranscriptionSummary:
         """
         Transcribe an arbitrary batch of audio/video files or folders using a producer-consumer
@@ -969,6 +990,10 @@ class TranscriberEngine:
                     if progress_callback:
                         progress_callback(idx + 1, total_files, frac, msg)
 
+                def _file_report_prog(pct: float, msg: str):
+                    if report_progress_callback:
+                        report_progress_callback(idx + 1, total_files, pct, msg)
+
                 res = self.transcribe_file(
                     audio_path=fpath,
                     output_dir=output_dir,
@@ -977,6 +1002,7 @@ class TranscriberEngine:
                     generate_json=generate_json,
                     predecoded=predecoded_data,
                     progress_callback=_file_prog,
+                    report_progress_callback=_file_report_prog,
                 )
                 results.append(res)
 
