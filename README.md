@@ -11,7 +11,9 @@
 
 A 100% local, privacy-preserving, multi-core CPU and GPU-accelerated (**NVIDIA CUDA**, **AMD ROCm / HIP**, and **Windows DirectML**) audio and video transcription and executive report generation package. Out of the box, **every transcription run automatically generates both a time-indexed plain-text transcript (`<stem>-Transcript.txt`) and a formatted Microsoft Word Executive Summary & Conversation Report (`<stem>-Conversation-Report.docx`)** containing extractive key takeaways, chronological topic tables, stage-by-stage timing telemetry, and full time-indexed dialogue.
 
-![Audio Data Transcription Toolkit GUI](docs/images/gui-screenshot.png)
+![Audio Data Transcription Toolkit — Media Queue & Whisper Model Selector](docs/images/webapp-queue-and-models.png)
+
+![Audio Data Transcription Toolkit — Deliverables, Executive Summary Reports & Live Telemetry](docs/images/webapp-results-and-telemetry.png)
 
 ---
 
@@ -35,9 +37,7 @@ flowchart LR
 2. Click **Code → Download ZIP** on GitHub and extract the folder.
 3. Double-click **`run-gui.bat`** (or run `./run-gui.sh` on Linux/macOS).
 
-Double-clicking `run-gui.bat` opens a pure native batch console (no PowerShell execution-policy bypass scripts or silent background downloads—if packages from `requirements.txt` are missing, it asks for your confirmation before running `pip install`), and launches the Desktop GUI:
-
-![Console splash screen opened by run-gui.bat](docs/images/run-gui-terminal.png)
+Double-clicking `run-gui.bat` opens a pure native batch console (no PowerShell execution-policy bypass scripts or silent background downloads—if packages from `requirements.txt` are missing, it asks for your confirmation before running `pip install`), and automatically opens the Modern Local Web App in your browser at `http://127.0.0.1:8765`.
 
 ---
 
@@ -92,7 +92,7 @@ pip install -r requirements.txt
 pip install -e .
 ```
 - Automatically probes physical vs. logical CPU cores (`detect_hardware_profile()`) and partitions cores across parallel CTranslate2 workers (`--workers`) and intra-op OpenMP threads (`--threads`, capped at 2–8 per worker to prevent OpenMP barrier contention).
-- For long recordings ($\ge 4\text{ minutes}$) when `workers > 1` on CPU, the engine splits the audio array at quiet 100 ms energy minima and dispatches chunks in parallel across all workers.
+- For long recordings (≥ 4 minutes) when `workers > 1` on CPU, the engine splits the audio array at quiet 100 ms energy minima and dispatches chunks in parallel across all workers.
 
 ```bash
 # Auto-tuned multi-worker CPU execution (generates both .txt transcript and .docx Executive Summary by default):
@@ -201,7 +201,7 @@ builder.save("Architecture-Sync-Report.docx")
 
 | Tool / Package | 100% Local Offline | Multi-Format Video/Audio (`.mp4`, `.mp3`, 32-bit `.wav`) | Far-Field Speech AGC Pre-Filter | Automated Word (`.docx`) Executive Summary Report | Multi-CPU + CUDA + ROCm + DirectML | Desktop GUI + Web UI + Python API |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`audio-data-transcription-toolkit` (This Repo)** | **Yes** | **Yes (Bundled PyAV)** | **Yes ($O(1)$ Block-RMS AGC)** | **Yes (Default ON)** | **Yes** | **Yes (All 3)** |
+| **`audio-data-transcription-toolkit` (This Repo)** | **Yes** | **Yes (Bundled PyAV)** | **Yes (`O(1)` Block-RMS AGC)** | **Yes (Default ON)** | **Yes** | **Yes (All 3)** |
 | **`faster-whisper`** (`SYSTRAN/faster-whisper`) | Yes | Yes | No | No (Library only) | CPU & CUDA only | Python API only |
 | **`WhisperX`** (`m-bain/whisperX`) | Yes (Requires HF token for pyannote) | Requires external `ffmpeg` | No | No (`.txt`/`.srt`/`.json` only) | CPU & CUDA | CLI & Python API |
 | **`Buzz`** (`chidiwilliams/buzz`) | Yes | Yes | No | No (Plain text / subtitles) | CPU & CUDA | Desktop GUI only |
@@ -252,7 +252,7 @@ Every CLI, GUI, and Python API run outputs a structured 6-stage timing breakdown
 | `--workers` | Number of parallel CTranslate2 execution workers (`num_workers`, default: auto from CPU/GPU topology) |
 | `--threads` | Number of intra-op CPU threads per worker (`cpu_threads`, default: auto from physical cores) |
 | `--batch-size` | Batch size for `BatchedInferencePipeline` (default: `16` on CPU, `24` on GPU) |
-| `--enhance` | Enable $O(1)$-memory High-Pass (~130 Hz) + 50 ms Block-RMS AGC for across-table / far-field voices |
+| `--enhance` | Enable `O(1)`-memory High-Pass (~130 Hz) + 50 ms Block-RMS AGC for across-table / far-field voices |
 | `--mix-streams` | Mix all audio tracks when transcribing multi-track video containers (`.mp4`, `.mkv`) |
 | `--docx` / `--no-docx` | Auto-generate a formatted Word (`.docx`) Executive Summary & Conversation Report per file (**ON by default**; pass `--no-docx` to disable) |
 | `--srt` | Export SubRip (`.srt`) timestamps subtitle file per recording |
@@ -274,7 +274,7 @@ This toolkit executes **Whisper** encoder–decoder Transformer models via **CTr
 #### 1. Whisper Encoder–Decoder Family (`tiny.en`, `base.en`, `small.en`, `medium.en`, `large-v3`, `large-v3-turbo`, `distil-large-v3`)
 1. **Raw Audio Array (Pre-Feature Extraction):**
    - **Input Array:** 1D contiguous `np.ndarray` of dtype `float32`, mono, sampled at **`16,000 Hz`**, normalized to `[-1.0, 1.0]`.
-   - **Shape:** `(N,)` where $N = 16000 \times \text{duration\_sec}$ (e.g., a standard 30-second Whisper window is `(480000,)`).
+   - **Shape:** `(N,)` where `N = 16,000 × duration_sec` (e.g., a standard 30-second Whisper window is `(480000,)`).
 2. **Log-Mel Spectrogram Feature Tensor (Encoder Input):**
    - Computed via Short-Time Fourier Transform (STFT) with `n_fft = 400` (25 ms window), `hop_length = 160` (10 ms stride), producing `3,000` frames per 30-second chunk.
    - **Whisper v1 / v2 (`tiny`, `base`, `small`, `medium`, `large-v2`):** `float32` / `float16` tensor of shape **`(B, 80, 3000)`** (80 mel frequency bins × 3,000 time frames).
