@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .audio_io import SUPPORTED_MEDIA_EXTENSIONS
 from .hardware import detect_hardware_profile
+from .summarizer import LOCAL_LLM_CATALOG, LLMConfig, probe_local_llm_backends
 from .transcribe import (
     DEFAULT_INITIAL_PROMPT,
     TranscriberEngine,
@@ -615,6 +616,20 @@ WEB_HTML = r"""<!DOCTYPE html>
         </label>
       </div>
 
+      <div style="margin-bottom:14px; padding:12px; border:1px solid var(--border); border-radius:10px; background:var(--bg-input);">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
+          <span class="field-lbl" style="margin:0; font-size:12px; color:var(--text);">Offline Executive Summary LLM (100% Local)</span>
+          <span class="pill" id="llm-status-pill" style="font-size:11px;">Checking Ollama / LM Studio…</span>
+        </div>
+        <div class="model-grid" id="llm-grid" style="margin-bottom:8px; grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));"></div>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+          <span id="llm-helper" style="font-size:11px; color:var(--text-muted);">Select qwen2.5:7b, qwen2.5:3b, or llama3.2:3b via local Ollama, LM Studio, or Transcript-Only mode.</span>
+          <label style="display:inline-flex; align-items:center; gap:6px; font-size:11.5px; color:var(--text-muted); cursor:pointer;">
+            <input type="checkbox" id="opt-inc-transcript"> Append Raw Transcript to .docx
+          </label>
+        </div>
+      </div>
+
       <details class="adv">
         <summary>Advanced Hardware &amp; Domain Vocabulary Prompt</summary>
         <div class="adv-grid">
@@ -712,6 +727,9 @@ WEB_HTML = r"""<!DOCTYPE html>
   let queuedFiles = [];
   let latestResults = [];
   let selectedModel = "base.en";
+  let selectedLlmBackend = "auto";
+  let selectedLlmModel = "qwen2.5:3b";
+  let llmInfoCache = { ollama_online: false, lmstudio_online: false, pulled_models: {}, catalog: [] };
   let lastLogCount = 0;
   let lastResultsSig = "";
   let lastModelsSig = "";
@@ -828,6 +846,79 @@ WEB_HTML = r"""<!DOCTYPE html>
     renderModels(modelCatalogCache, modelCachedMap, true);
   }
 
+  function renderLlmOptions() {
+    const grid = document.getElementById("llm-grid");
+    const pulled = llmInfoCache.pulled_models || {};
+    const options = [
+      ...(llmInfoCache.catalog || []).map(m => ({
+        key: `ollama|${m.id}`,
+        backend: "ollama",
+        model: m.id,
+        label: m.label,
+        sub: `${m.size} • ${m.speed}`,
+        ready: llmInfoCache.ollama_online && Boolean(pulled[m.id]),
+        badge: pulled[m.id] ? "Pulled" : "",
+        hint: pulled[m.id] ? `Ready locally in Ollama (${m.desc})` : `Run: ${m.pull_cmd}`,
+      })),
+      {
+        key: "lmstudio|",
+        backend: "lmstudio",
+        model: (llmInfoCache.lmstudio_models && llmInfoCache.lmstudio_models[0]) || "local-model",
+        label: "LM Studio",
+        sub: "127.0.0.1:1234",
+        ready: Boolean(llmInfoCache.lmstudio_online),
+        badge: llmInfoCache.lmstudio_online ? "Online" : "",
+        hint: llmInfoCache.lmstudio_online ? "LM Studio local server detected on port 1234." : "Start LM Studio Local Server on 127.0.0.1:1234.",
+      },
+      {
+        key: "none|",
+        backend: "none",
+        model: "",
+        label: "Transcript Only",
+        sub: "No LLM (.txt + .md)",
+        ready: true,
+        badge: "",
+        hint: "Skips LLM synthesis; exports verbatim transcript + Executive Summary prompt .md.",
+      },
+    ];
+
+    const activeKey = selectedLlmBackend === "none" ? "none|" : (selectedLlmBackend === "lmstudio" ? "lmstudio|" : `ollama|${selectedLlmModel}`);
+    grid.innerHTML = options.map(o => `
+      <button type="button" class="model-card ${o.key === activeKey ? "active" : ""}" data-llm-backend="${escapeHtml(o.backend)}" data-llm-model="${escapeHtml(o.model)}" data-llm-hint="${escapeHtml(o.hint)}">
+        <div class="model-top">
+          <span class="model-name">${escapeHtml(o.label)}</span>
+          ${o.badge ? `<span class="cached-tag">${escapeHtml(o.badge)}</span>` : ""}
+        </div>
+        <div class="model-sub">${escapeHtml(o.sub)}</div>
+      </button>
+    `).join("");
+
+    const activeOpt = options.find(o => o.key === activeKey);
+    if (activeOpt) {
+      document.getElementById("llm-helper").textContent = activeOpt.hint;
+    }
+
+    const pill = document.getElementById("llm-status-pill");
+    if (llmInfoCache.ollama_online) {
+      pill.textContent = `Ollama Online (${(llmInfoCache.ollama_models || []).length} model(s))`;
+      pill.className = "pill offline";
+    } else if (llmInfoCache.lmstudio_online) {
+      pill.textContent = "LM Studio Online";
+      pill.className = "pill offline";
+    } else {
+      pill.textContent = "No Local LLM Running";
+      pill.className = "pill";
+    }
+  }
+
+  document.getElementById("llm-grid").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-llm-backend]");
+    if (!card) return;
+    selectedLlmBackend = card.getAttribute("data-llm-backend") || "auto";
+    selectedLlmModel = card.getAttribute("data-llm-model") || "qwen2.5:3b";
+    renderLlmOptions();
+  });
+
   async function loadInfo() {
     try {
       const d = await apiFetch("/api/info");
@@ -840,6 +931,20 @@ WEB_HTML = r"""<!DOCTYPE html>
       modelCatalogCache = d.models;
       modelCachedMap = d.cached_models;
       selectModel(selectedModel);
+      if (d.local_llms) {
+        llmInfoCache = d.local_llms;
+        // Auto-highlight an already-pulled local model if present
+        const pulled = d.local_llms.pulled_models || {};
+        if (d.local_llms.ollama_online) {
+          selectedLlmBackend = "ollama";
+          if (pulled["qwen2.5:7b"]) selectedLlmModel = "qwen2.5:7b";
+          else if (pulled["qwen2.5:3b"]) selectedLlmModel = "qwen2.5:3b";
+          else if (pulled["llama3.2:3b"]) selectedLlmModel = "llama3.2:3b";
+        } else if (d.local_llms.lmstudio_online) {
+          selectedLlmBackend = "lmstudio";
+        }
+        renderLlmOptions();
+      }
       if (d.initial_files && d.initial_files.length) {
         addFileItems(d.initial_files);
       }
@@ -921,6 +1026,9 @@ WEB_HTML = r"""<!DOCTYPE html>
       generate_json: document.getElementById("opt-json").checked,
       skip_existing: document.getElementById("opt-skip").checked,
       initial_prompt: document.getElementById("opt-prompt").value.trim(),
+      llm_backend: selectedLlmBackend,
+      llm_model: selectedLlmModel,
+      include_raw_transcript_in_docx: document.getElementById("opt-inc-transcript").checked,
     };
     try {
       await apiFetch("/api/run", {
@@ -1190,6 +1298,7 @@ def create_web_server(
                     "default_prompt": DEFAULT_INITIAL_PROMPT,
                     "models": MODEL_CATALOG,
                     "cached_models": _detect_cached_models(),
+                    "local_llms": probe_local_llm_backends(timeout_sec=0.4),
                     "initial_files": initial_items,
                 })
             elif self.path == "/api/status":
@@ -1325,6 +1434,10 @@ def create_web_server(
 
                 def _worker():
                     try:
+                        llm_cfg = LLMConfig(
+                            backend=str(cfg.get("llm_backend") or "auto"),
+                            model=str(cfg.get("llm_model") or "qwen2.5:3b"),
+                        )
                         engine = TranscriberEngine(
                             model_size=str(cfg.get("model_size", "base.en")),
                             device=str(cfg.get("device", "auto")),
@@ -1335,6 +1448,8 @@ def create_web_server(
                             enhance_speech=bool(cfg.get("enhance_speech", True)),
                             mix_all_audio_streams=bool(cfg.get("mix_all_audio_streams", False)),
                             initial_prompt=str(cfg.get("initial_prompt") or DEFAULT_INITIAL_PROMPT),
+                            llm_config=llm_cfg,
+                            include_raw_transcript_in_docx=bool(cfg.get("include_raw_transcript_in_docx", False)),
                             log_fn=_log,
                         )
 
@@ -1374,7 +1489,7 @@ def create_web_server(
                                 "json_path": r.json_path,
                                 "output_dir": out_dir_p,
                             })
-                            for text_p in (r.transcript_txt_path, r.srt_path, r.json_path):
+                            for text_p in (r.transcript_txt_path, r.prompt_md_path, r.srt_path, r.json_path):
                                 if text_p and os.path.exists(text_p):
                                     rp = os.path.realpath(text_p)
                                     new_read.add(rp)

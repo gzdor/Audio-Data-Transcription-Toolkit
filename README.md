@@ -255,6 +255,10 @@ Every CLI, GUI, and Python API run outputs a structured 6-stage timing breakdown
 | `--enhance` | Enable `O(1)`-memory High-Pass (~130 Hz) + 50 ms Block-RMS AGC for across-table / far-field voices |
 | `--mix-streams` | Mix all audio tracks when transcribing multi-track video containers (`.mp4`, `.mkv`) |
 | `--docx` / `--no-docx` | Auto-generate a formatted Word (`.docx`) Executive Summary & Conversation Report per file (**ON by default**; pass `--no-docx` to disable) |
+| `--llm-backend` | 100% offline local LLM backend for abstractive Executive Summary synthesis: `auto` (default), `ollama`, `lmstudio`, or `none` |
+| `--llm-model` | Local offline LLM model tag: `qwen2.5:7b` (best quality), `qwen2.5:3b` (fast laptop default), or `llama3.2:3b` (Meta lightweight alternative) |
+| `--llm-base-url` | Optional localhost URL override (`http://127.0.0.1:11434` for Ollama or `http://127.0.0.1:1234` for LM Studio; non-localhost URLs are blocked) |
+| `--include-transcript-in-docx` | Append the full verbatim time-indexed transcript as Appendix B inside the `.docx` report (default: off; full transcript is always saved in `<stem>-Transcript.txt`) |
 | `--srt` | Export SubRip (`.srt`) timestamps subtitle file per recording |
 | `--json` | Export per-file structured JSON transcript and stage timing breakdown |
 | `--telemetry-json` | Export aggregate batch timing benchmark JSON across all recordings |
@@ -328,4 +332,25 @@ While this toolkit standardizes on **Whisper + Silero VAD** for universal CPU/CU
 - **CPU-only Laptop (Fastest Daily Driver):** Use **`base.en`** (default, ~145 MB, ~25x RT) or **`small.en`** (~480 MB, ~12x RT) with `--enhance` enabled.
 - **NVIDIA CUDA / AMD ROCm GPU (Maximum Accuracy):** Use **`large-v3-turbo`** (~1.6 GB, ~35–50x RT on GPU) with `--compute-type float16` or `int8_float16`.
 - **Noisy / Across-the-Table Conference Room Recordings:** Pair **`small.en`** or **`large-v3-turbo`** with **Far-Field Speech AGC** (`--enhance`) and a custom domain vocabulary prompt (`--prompt`) listing key technical terms and speaker names.
+
+---
+
+### E. 100% Offline Local LLM Executive Summary Synthesis (`Ollama` & `LM Studio`)
+
+When generating the `.docx` Executive Summary report, the toolkit connects **strictly over localhost** (`127.0.0.1:11434` for Ollama or `127.0.0.1:1234` for LM Studio—remote/cloud URLs are blocked by an offline privacy guard) to synthesize raw Whisper transcripts into cohesive executive prose, key facts/costs tables, and concrete action items (using automatic **Map-Reduce chunking** for recordings > 30 minutes).
+
+Install [Ollama](https://ollama.com) and pull any of the three supported offline models:
+
+| Offline LLM Model | Pull Command | Size / RAM | CPU Speed (Core Ultra 7) | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| **`qwen2.5:7b`** | `ollama pull qwen2.5:7b` | ~4.7 GB / ~6.5 GB RAM | ~45–75 s/report | **Best Quality:** Highest executive prose quality, strict JSON fidelity, and exact numerical/technical retention. |
+| **`qwen2.5:3b`** | `ollama pull qwen2.5:3b` | ~1.9 GB / ~3.2 GB RAM | ~20–35 s/report | **Fast Laptop Default:** Lightweight and ~2.5× faster on CPU laptops with strong structured extraction. |
+| **`llama3.2:3b`** | `ollama pull llama3.2:3b` | ~2.0 GB / ~3.2 GB RAM | ~18–30 s/report | **Meta Lightweight Alternative:** Fast local synthesis with natural conversational English prose. |
+
+```bash
+# Run 100% offline transcription + Executive Summary synthesis with qwen2.5:7b via local Ollama:
+python main.py ./recordings/meeting.m4a --model base.en --enhance --llm-backend ollama --llm-model qwen2.5:7b
+```
+
+If no local LLM server is running, the toolkit never fakes an Executive Summary—it generates an honest **Time-Indexed Audio Transcript Report** and saves a companion `<stem>-Executive-Summary-Prompt.md` file.
 

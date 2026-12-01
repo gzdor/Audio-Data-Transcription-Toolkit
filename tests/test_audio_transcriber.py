@@ -227,6 +227,136 @@ class TestAudioTranscriberToolkit(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_offline_llm_summarizer_and_executive_docx(self):
+        import json
+        import docx
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from audio_transcriber.summarizer import (
+            ExecutiveSummarizer,
+            LLMConfig,
+            _validate_local_url,
+            build_manual_prompt_markdown,
+        )
+
+        # 1. Offline privacy guard rejects remote URLs
+        with self.assertRaises(ValueError):
+            _validate_local_url("https://api.openai.com/v1")
+
+        # 2. Mock local Ollama server returning fenced JSON
+        mock_payload = {
+            "report_title": "System Architecture & Signal Processing Executive Review",
+            "subtitle": "AGC Filter Tuning, Batch Throughput & Deployment Plan",
+            "conversation_type": "Engineering Design Review",
+            "participants": ["Alex Rivera (Systems Lead)", "Jordan Patel (DSP Engineer)"],
+            "primary_topics": ["Far-Field Speech AGC", "Multi-Worker CPU Scaling", "Offline Report Generation"],
+            "executive_summary_paragraphs": [
+                "Alex Rivera and Jordan Patel reviewed the end-to-end audio transcription and signal processing pipeline to improve far-field speech intelligibility and batch throughput.",
+                "Benchmarks confirmed that 130 Hz high-pass filtering paired with 50 ms block-RMS AGC boosts quiet voices while holding temporary memory under 8 MB across multi-hour recordings.",
+            ],
+            "core_takeaway_title": "CORE ENGINEERING CONCLUSION",
+            "core_takeaway_body": "Block-vectorized AGC plus multi-worker INT8 CTranslate2 achieves 25x real-time CPU throughput with zero cloud dependency.",
+            "thematic_sections": [
+                {
+                    "heading": "Front-End Audio Conditioning",
+                    "time_window": "00:00:00 – 00:00:30",
+                    "summary": "Reviewed low-frequency rumble suppression and dynamic range normalization.",
+                    "bullets": [
+                        {"prefix": "High-Pass Filter: ", "detail": "Strips 130 Hz HVAC noise prior to RMS gain scaling [00:12]."},
+                    ],
+                }
+            ],
+            "key_facts_and_entities": [
+                {"category": "Technical Metric", "item": "Peak AGC RAM", "details": "< 8 MB per 60-second chunk"},
+                {"category": "Throughput", "item": "CPU Batch Speed", "details": "25.0x Real-Time on INT8"},
+            ],
+            "action_items": [
+                {"action": "Deploy updated offline executive summary pipeline", "owner": "Jordan Patel", "next_step": "Complete unit tests and tag v2.3.0"},
+            ],
+        }
+
+        class MockOllama(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/api/tags":
+                    body = json.dumps({"models": [{"name": "qwen2.5:3b"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                resp_obj = {"message": {"content": "```json\n" + json.dumps(mock_payload) + "\n```"}}
+                body = json.dumps(resp_obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), MockOllama)
+        port = srv.server_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            segments = [
+                {"start": 0.0, "end": 12.0, "text": "Welcome to the signal processing design review covering AGC filtering."},
+                {"start": 12.5, "end": 28.0, "text": "Block-RMS AGC keeps temporary RAM under 8 MB while achieving 25x real-time throughput."},
+            ]
+            summarizer = ExecutiveSummarizer(
+                config=LLMConfig(backend="ollama", model="qwen2.5:3b", base_url=f"http://127.0.0.1:{port}"),
+                log_fn=lambda _: None,
+            )
+            report = summarizer.synthesize("design_review.mp4", segments, duration_sec=30.0)
+            self.assertIsNotNone(report)
+            self.assertEqual(report.report_title, "System Architecture & Signal Processing Executive Review")
+            self.assertEqual(len(report.executive_summary_paragraphs), 2)
+            self.assertEqual(len(report.key_facts_and_entities), 2)
+            self.assertEqual(len(report.action_items), 1)
+
+            # Verify gold-standard Executive Summary .docx rendering
+            blocks = group_transcript_segments(segments)
+            timings = {
+                "file_size_mb": 10.0, "container_info": "MP4 [aac]", "audio_duration_sec": 30.0,
+                "speech_duration_sec": 28.0, "decode_sec": 0.1, "enhance_sec": 0.02,
+                "model_load_sec": 0.5, "inference_sec": 1.0, "postprocess_sec": 0.01,
+                "summarize_sec": 1.2, "deliverables_sec": 0.05, "total_wall_sec": 2.88,
+                "speedup_x_rt": 10.4, "rtf": 0.096, "decode_pct": 3.5, "enhance_pct": 0.7,
+                "model_load_pct": 17.4, "inference_pct": 34.7, "postprocess_pct": 0.3,
+                "summarize_pct": 41.7,
+            }
+            with tempfile.TemporaryDirectory() as tmp:
+                out_docx = os.path.join(tmp, "Exec-Summary.docx")
+                build_auto_docx_report(
+                    output_docx_path=out_docx,
+                    audio_path="/recordings/design_review.mp4",
+                    segments=segments,
+                    grouped_blocks=blocks,
+                    timings=timings,
+                    hardware_summary="CPU INT8",
+                    executive_summary=report,
+                    include_raw_transcript=False,
+                )
+                doc = docx.Document(out_docx)
+                full_text = "\n".join(p.text for p in doc.paragraphs)
+                self.assertIn("System Architecture & Signal Processing Executive Review", full_text)
+                self.assertIn("1. Executive Summary", full_text)
+                self.assertIn("2. Thematic & Chronological Discussion Breakdown", full_text)
+                self.assertIn("3. Key Entities, Technical Figures, Costs & References", full_text)
+                self.assertIn("4. Action Items, Decisions & Next Steps", full_text)
+                self.assertNotIn("Appendix B. Full Time-Indexed Transcript", full_text)
+
+                # Verify manual prompt bundle generator
+                md = build_manual_prompt_markdown("design_review.mp4", segments)
+                self.assertIn("qwen2.5:7b", md)
+                self.assertIn("llama3.2:3b", md)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

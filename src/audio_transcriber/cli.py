@@ -12,6 +12,7 @@ import sys
 from .audio_io import probe_media_file
 from .hardware import detect_hardware_profile
 from .postprocess import DEFAULT_TECHNICAL_REPLACEMENTS, load_custom_replacements
+from .summarizer import LLMConfig, probe_local_llm_backends
 from .transcribe import DEFAULT_INITIAL_PROMPT, TranscriberEngine
 
 
@@ -107,6 +108,27 @@ def main():
         dest="docx",
         action="store_false",
         help="Disable automatic Word (.docx) Executive Summary & Conversation Report generation",
+    )
+    parser.add_argument(
+        "--llm-backend",
+        default="auto",
+        choices=["auto", "ollama", "lmstudio", "none"],
+        help="100%% offline local LLM backend for Executive Summary synthesis (default: auto)",
+    )
+    parser.add_argument(
+        "--llm-model",
+        default="qwen2.5:3b",
+        help="Offline local LLM model name (e.g., qwen2.5:7b, qwen2.5:3b, llama3.2:3b)",
+    )
+    parser.add_argument(
+        "--llm-base-url",
+        default=None,
+        help="Optional localhost URL override (e.g., http://127.0.0.1:11434 or http://127.0.0.1:1234)",
+    )
+    parser.add_argument(
+        "--include-transcript-in-docx",
+        action="store_true",
+        help="Append the full verbatim time-indexed transcript as Appendix B in the .docx report",
     )
     parser.add_argument(
         "--srt",
@@ -207,6 +229,12 @@ def main():
         else DEFAULT_TECHNICAL_REPLACEMENTS
     )
 
+    llm_cfg = LLMConfig(
+        backend=args.llm_backend,
+        model=args.llm_model,
+        base_url=args.llm_base_url,
+    )
+
     engine = TranscriberEngine(
         model_size=args.model,
         device=args.device,
@@ -218,6 +246,8 @@ def main():
         mix_all_audio_streams=args.mix_streams,
         initial_prompt=args.prompt,
         replacements=replacements,
+        llm_config=llm_cfg,
+        include_raw_transcript_in_docx=args.include_transcript_in_docx,
     )
 
     if len(args.inputs) == 1 and os.path.isfile(args.inputs[0]) and args.output_txt:

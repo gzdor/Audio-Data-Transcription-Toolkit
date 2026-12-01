@@ -230,88 +230,6 @@ class MeetingReportBuilder:
         self.doc.save(output_path)
 
 
-_STOPWORDS = {
-    "the", "and", "that", "this", "with", "from", "have", "for", "not", "are", "was",
-    "were", "but", "what", "all", "when", "we're", "there", "can", "you", "your",
-    "they", "their", "about", "like", "just", "going", "know", "think", "really",
-    "would", "could", "should", "into", "some", "more", "than", "then", "them",
-    "also", "very", "because", "where", "which", "been", "being", "will", "here",
-    "yeah", "okay", "right", "well", "thing", "things", "those", "these", "much",
-    "over", "only", "other", "such", "even", "back", "after", "before", "through",
-}
-
-
-def _extract_top_keywords(texts: List[str], top_k: int = 6) -> List[str]:
-    import re
-    counts: Dict[str, int] = {}
-    for t in texts:
-        for w in re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", t):
-            lw = w.lower()
-            if lw not in _STOPWORDS and len(lw) >= 4:
-                counts[lw] = counts.get(lw, 0) + 1
-    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    return [k for k, _ in ranked[:top_k]]
-
-
-def _extract_key_takeaways(segments: List[Dict], max_items: int = 5) -> List[Dict]:
-    """
-    Select up to `max_items` high-information representative statements spread across
-    the chronological span of the recording using TF-weighted keyword density scoring.
-    """
-    import re
-    if not segments:
-        return []
-
-    word_freq: Dict[str, int] = {}
-    for seg in segments:
-        for w in re.findall(r"[A-Za-z][A-Za-z0-9\-]{3,}", seg.get("text", "")):
-            lw = w.lower()
-            if lw not in _STOPWORDS:
-                word_freq[lw] = word_freq.get(lw, 0) + 1
-
-    if not word_freq:
-        return segments[:max_items]
-
-    scored = []
-    for idx, seg in enumerate(segments):
-        txt = seg.get("text", "").strip()
-        words = txt.split()
-        if len(words) < 7:
-            continue
-        tokens = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9\-]{3,}", txt) if w.lower() not in _STOPWORDS]
-        if not tokens:
-            continue
-        score = sum(word_freq.get(t, 0) for t in set(tokens)) / (len(words) ** 0.35)
-        scored.append((score, idx, seg))
-
-    if not scored:
-        return segments[: min(max_items, len(segments))]
-
-    # Partition recording into chronological buckets so takeaways cover the whole recording
-    n_buckets = min(max_items, len(scored))
-    bucket_size = max(1, len(segments) // n_buckets)
-    selected = []
-    used_indices = set()
-    for b in range(n_buckets):
-        b_start = b * bucket_size
-        b_end = (b + 1) * bucket_size if b + 1 < n_buckets else len(segments)
-        candidates = [item for item in scored if b_start <= item[1] < b_end]
-        if candidates:
-            best = max(candidates, key=lambda x: x[0])
-            selected.append(best[2])
-            used_indices.add(best[1])
-
-    if len(selected) < max_items:
-        for score, idx, seg in sorted(scored, key=lambda x: -x[0]):
-            if idx not in used_indices:
-                selected.append(seg)
-                used_indices.add(idx)
-                if len(selected) >= max_items:
-                    break
-
-    return sorted(selected, key=lambda s: float(s.get("start", 0.0)))
-
-
 def build_auto_docx_report(
     output_docx_path: str,
     audio_path: str,
@@ -319,11 +237,28 @@ def build_auto_docx_report(
     grouped_blocks: List[Dict],
     timings: Dict[str, Any],
     hardware_summary: str,
+    executive_summary: Optional[Any] = None,
+    transcript_txt_path: Optional[str] = None,
+    prompt_md_path: Optional[str] = None,
+    include_raw_transcript: bool = False,
 ) -> str:
     """
-    Automatically generate a formatted Word (.docx) Executive Summary & Time-Indexed
-    Conversation Report for any transcribed recording, including key takeaways,
-    section topic overview, pipeline timing telemetry, and chronological dialogue.
+    Generate a publication-grade Microsoft Word (.docx) Executive Summary Report.
+
+    - When `executive_summary` (ExecutiveReportData from an offline local LLM such as
+      Ollama qwen2.5:7b, qwen2.5:3b, or llama3.2:3b) is provided, renders a true
+      synthesized Executive Summary modeled after formal executive briefings:
+        1. Executive Summary (2–3 narrative prose paragraphs + Core Takeaway callout)
+        2. Thematic & Chronological Discussion Breakdown (synthesized headings & bullets)
+        3. Key Entities, Technical Figures, Costs & References Table
+        4. Action Items, Decisions & Next Steps Table
+        Appendix A: Processing Telemetry & Companion Transcript Reference
+        Appendix B (optional): Full Time-Indexed Transcript (if `include_raw_transcript=True`)
+
+    - When `executive_summary` is None (no local offline LLM configured/running), renders
+      an honest Time-Indexed Audio Transcript Report without faking an Executive Summary
+      from raw transcript fragments, and directs the user to enable Ollama or use the
+      companion prompt markdown bundle.
     """
     builder = MeetingReportBuilder()
     base_name = os.path.basename(audio_path)
@@ -334,94 +269,164 @@ def build_auto_docx_report(
     rtf = float(timings.get("rtf", 0.0))
     total_words = sum(len(s.get("text", "").split()) for s in segments)
     wpm = (total_words / (speech_sec / 60.0)) if speech_sec > 0 else 0.0
-    top_terms = _extract_top_keywords([s.get("text", "") for s in segments], top_k=8)
+    gen_ts = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    builder.add_title(f"Executive Summary & Audio Transcription Report: {base_name}")
-    builder.add_subtitle(
-        f"Automated Executive Takeaways, Topic Breakdown, Time-Indexed Transcript & Telemetry | Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}"
-    )
-
-    builder.add_metadata_table([
-        ("Source Media File", f"{audio_path} ({timings.get('file_size_mb', 0.0):.2f} MB | {timings.get('container_info', 'Audio/Video')})"),
-        ("Recording Duration", f"{sec_to_hms(dur_sec)} ({dur_sec:.1f}s / {dur_sec/60.0:.1f} min) | Active Speech: {sec_to_hms(speech_sec)}"),
-        ("Speech & Pace", f"{len(segments)} segments | {len(grouped_blocks)} dialogue blocks | {total_words:,} words ({wpm:.0f} WPM)"),
-        ("Primary Topics / Terms", ", ".join(top_terms) if top_terms else "General conversation / audio recording"),
-        ("Hardware & Speed", f"{hardware_summary} | Wall Time: {wall_sec:.2f}s ({speedup:.1f}x Real-Time, RTF: {rtf:.4f})"),
-    ])
-
-    # Section 1: Executive Summary & Key Takeaways
-    builder.add_h1("1. Executive Summary & Key Takeaways")
-    section_groups: Dict[str, List[Dict]] = {}
-    for blk in grouped_blocks:
-        section_groups.setdefault(blk["section"], []).append(blk)
-
-    builder.add_body(
-        f"This report synthesizes the audio recording '{base_name}' spanning {sec_to_hms(dur_sec)} "
-        f"({dur_sec/60.0:.1f} minutes) with {total_words:,} transcribed words across {len(grouped_blocks)} "
-        f"grouped dialogue blocks and {len(section_groups)} chronological section(s). "
-        + (
-            f"Primary recurring themes and terminology identified across the recording include: {', '.join(top_terms)}."
-            if top_terms
-            else ""
-        )
-    )
-
-    takeaways = _extract_key_takeaways(segments, max_items=5)
-    if takeaways:
-        lead = takeaways[0]
-        builder.add_callout(
-            f"[{sec_to_hms(lead['start'])} – {sec_to_hms(lead['end'])}] \"{lead['text']}\"",
-            "KEY HIGHLIGHT FROM RECORDING",
-        )
-        builder.add_h2("Representative Highlights Across Recording")
-        for tk_seg in takeaways:
-            ts_prefix = f"[{sec_to_hms(tk_seg['start'])} – {sec_to_hms(tk_seg['end'])}] "
-            builder.add_bullet(tk_seg["text"], bold_prefix=ts_prefix)
-
-    if section_groups:
-        builder.add_h2("Chronological Section & Topic Overview")
-        sec_rows = []
-        for sec_name, blks in section_groups.items():
-            s_t0 = min(b["start"] for b in blks)
-            s_t1 = max(b["end"] for b in blks)
-            s_texts = [" ".join(b["texts"]) for b in blks]
-            s_words = sum(len(t.split()) for t in s_texts)
-            s_terms = ", ".join(_extract_top_keywords(s_texts, top_k=5)) or "General discussion"
-            sec_rows.append((sec_name, f"{sec_to_hms(s_t0)} – {sec_to_hms(s_t1)}", f"{s_words:,} words", s_terms))
-        builder.add_styled_table(
-            ["Chronological Section", "Time Window", "Volume", "Dominant Keywords / Themes"],
-            sec_rows,
-            [2.2, 1.4, 1.0, 2.2],
-            font_size_pt=9.0,
-        )
-
-    # Section 2: Pipeline Execution Timing & Telemetry
-    builder.add_h1("2. Pipeline Execution Timing & Telemetry")
     timing_rows = [
         ("1. Media Decode & 16 kHz Resampling", f"{timings.get('decode_sec', 0.0):.2f}s", f"{timings.get('decode_pct', 0.0):.1f}%"),
         ("2. High-Pass + RMS AGC Speech Enhancement", f"{timings.get('enhance_sec', 0.0):.2f}s", f"{timings.get('enhance_pct', 0.0):.1f}%"),
         ("3. Model Initialization (Amortized)", f"{timings.get('model_load_sec', 0.0):.2f}s", f"{timings.get('model_load_pct', 0.0):.1f}%"),
         ("4. VAD + ASR Inference", f"{timings.get('inference_sec', 0.0):.2f}s", f"{timings.get('inference_pct', 0.0):.1f}%"),
         ("5. Regex Post-Processing & Grouping", f"{timings.get('postprocess_sec', 0.0):.2f}s", f"{timings.get('postprocess_pct', 0.0):.1f}%"),
-        ("Total End-to-End Pipeline Wall Time", f"{wall_sec:.2f}s ({speedup:.1f}x RT)", "100.0%"),
     ]
-    builder.add_styled_table(
-        ["Pipeline Stage", "Elapsed Time", "% of Total Wall Time"],
-        timing_rows,
-        [3.4, 1.8, 1.6],
-        font_size_pt=9.0,
+    if float(timings.get("summarize_sec", 0.0)) > 0.0:
+        timing_rows.append(
+            ("6. Offline LLM Executive Synthesis", f"{timings.get('summarize_sec', 0.0):.2f}s", f"{timings.get('summarize_pct', 0.0):.1f}%")
+        )
+    timing_rows.append(("Total End-to-End Pipeline Wall Time", f"{wall_sec:.2f}s ({speedup:.1f}x RT)", "100.0%"))
+
+    # ==========================================================================
+    # MODE A: True LLM-Synthesized Executive Summary Report
+    # ==========================================================================
+    if executive_summary is not None:
+        builder.add_title(executive_summary.report_title)
+        builder.add_subtitle(f"{executive_summary.subtitle} | Generated {gen_ts}")
+
+        meta_rows = [
+            ("Source Recording", f"{base_name} ({timings.get('file_size_mb', 0.0):.2f} MB | {timings.get('container_info', 'Audio/Video')})"),
+            ("Duration & Volume", f"{sec_to_hms(dur_sec)} ({dur_sec/60.0:.1f} min) | {total_words:,} words ({wpm:.0f} WPM)"),
+            ("Conversation Type", executive_summary.conversation_type),
+        ]
+        if executive_summary.participants:
+            meta_rows.append(("Participants", " | ".join(executive_summary.participants)))
+        if executive_summary.primary_topics:
+            meta_rows.append(("Primary Topics", ", ".join(executive_summary.primary_topics)))
+        meta_rows.append(("Offline Synthesis Engine", f"100% Local ({executive_summary.llm_backend_used}) | Synthesis: {executive_summary.synthesis_sec:.1f}s"))
+        builder.add_metadata_table(meta_rows)
+
+        # Section 1: Executive Summary
+        builder.add_h1("1. Executive Summary")
+        for para in executive_summary.executive_summary_paragraphs:
+            builder.add_body(para)
+
+        if executive_summary.core_takeaway_body:
+            builder.add_callout(
+                executive_summary.core_takeaway_body,
+                executive_summary.core_takeaway_title or "BOTTOM-LINE EXECUTIVE TAKEAWAY",
+            )
+
+        # Section 2: Thematic & Chronological Discussion Breakdown
+        next_sec_num = 2
+        if executive_summary.thematic_sections:
+            builder.add_h1(f"{next_sec_num}. Thematic & Chronological Discussion Breakdown")
+            for idx, sec in enumerate(executive_summary.thematic_sections, 1):
+                tw = f" [{sec['time_window']}]" if sec.get("time_window") else ""
+                builder.add_h2(f"{next_sec_num}.{idx}{tw} — {sec.get('heading', 'Topic')}")
+                if sec.get("summary"):
+                    builder.add_body(sec["summary"])
+                for b in sec.get("bullets") or []:
+                    builder.add_bullet(b.get("detail", ""), bold_prefix=b.get("prefix", ""))
+            next_sec_num += 1
+
+        # Section 3: Key Entities, Technical Figures, Costs & References
+        if executive_summary.key_facts_and_entities:
+            builder.add_h1(f"{next_sec_num}. Key Entities, Technical Figures, Costs & References")
+            fact_rows = [
+                (f.get("category", "Detail"), f.get("item", ""), f.get("details", ""))
+                for f in executive_summary.key_facts_and_entities
+            ]
+            builder.add_styled_table(
+                ["Category", "Entity / Metric / Topic", "Key Details & Context"],
+                fact_rows,
+                [1.4, 1.9, 3.5],
+                font_size_pt=9.0,
+            )
+            next_sec_num += 1
+
+        # Section 4: Action Items, Decisions & Next Steps
+        if executive_summary.action_items:
+            builder.add_h1(f"{next_sec_num}. Action Items, Decisions & Next Steps")
+            act_rows = [
+                (a.get("action", ""), a.get("owner", "Unassigned"), a.get("next_step", ""))
+                for a in executive_summary.action_items
+            ]
+            builder.add_styled_table(
+                ["Action Item / Decision", "Owner / Point of Contact", "Next Step & Context"],
+                act_rows,
+                [2.3, 1.6, 2.9],
+                font_size_pt=9.0,
+            )
+            next_sec_num += 1
+
+        # Appendix A: Processing Telemetry & Companion Files
+        builder.add_h1("Appendix A. Processing Telemetry & Companion Files")
+        comp_note = f"Full verbatim time-indexed transcript: {os.path.basename(transcript_txt_path)}" if transcript_txt_path else f"Source path: {audio_path}"
+        builder.add_body(f"{comp_note} | Hardware: {hardware_summary} | Speedup: {speedup:.1f}x RT (RTF: {rtf:.4f}).")
+        builder.add_styled_table(
+            ["Pipeline Stage", "Elapsed Time", "% of Total Wall Time"],
+            timing_rows,
+            [3.4, 1.8, 1.6],
+            font_size_pt=8.5,
+        )
+
+        # Appendix B (Optional): Full Time-Indexed Transcript
+        if include_raw_transcript and grouped_blocks:
+            builder.add_h1("Appendix B. Full Time-Indexed Transcript")
+            current_sec = None
+            for block in grouped_blocks:
+                if block["section"] != current_sec:
+                    current_sec = block["section"]
+                    builder.add_h2(current_sec)
+                t_str = f"[{sec_to_hms(block['start'])} – {sec_to_hms(block['end'])}] {block['speaker']}: "
+                builder.add_bullet(" ".join(block["texts"]), bold_prefix=t_str)
+
+        builder.save(output_docx_path)
+        return output_docx_path
+
+    # ==========================================================================
+    # MODE B: Honest No-LLM Fallback (Time-Indexed Transcript Report)
+    # ==========================================================================
+    builder.add_title(f"Time-Indexed Audio Transcript Report: {base_name}")
+    builder.add_subtitle(
+        f"Verbatim ASR Transcript & Execution Telemetry (No Local LLM Synthesis Configured) | Generated {gen_ts}"
     )
 
-    # Section 3: Full Time-Indexed Transcript
-    builder.add_h1("3. Chronological Section Breakdown & Full Time-Indexed Dialogue")
+    builder.add_metadata_table([
+        ("Source Media File", f"{base_name} ({timings.get('file_size_mb', 0.0):.2f} MB | {timings.get('container_info', 'Audio/Video')})"),
+        ("Recording Duration", f"{sec_to_hms(dur_sec)} ({dur_sec/60.0:.1f} min) | Active Speech: {sec_to_hms(speech_sec)}"),
+        ("Speech & Pace", f"{len(segments)} segments | {len(grouped_blocks)} dialogue blocks | {total_words:,} words ({wpm:.0f} WPM)"),
+        ("Hardware & Speed", f"{hardware_summary} | Wall Time: {wall_sec:.2f}s ({speedup:.1f}x Real-Time, RTF: {rtf:.4f})"),
+    ])
+
+    prompt_note = (
+        f" A ready-to-use prompt bundle was also saved to '{os.path.basename(prompt_md_path)}'."
+        if prompt_md_path
+        else ""
+    )
+    builder.add_callout(
+        "No local offline LLM server (Ollama or LM Studio) was detected during this run, so this document contains "
+        "the clean time-indexed verbatim transcript rather than an abstractive Executive Summary. To enable 100% "
+        "offline Executive Summary synthesis automatically, install Ollama and run one of: "
+        "`ollama pull qwen2.5:7b` (best quality), `ollama pull qwen2.5:3b` (fast CPU laptop default), or "
+        "`ollama pull llama3.2:3b` (lightweight Meta alternative)." + prompt_note,
+        "OFFLINE EXECUTIVE SUMMARY SYNTHESIS NOT ACTIVE",
+    )
+
+    builder.add_h1("1. Time-Indexed Verbatim Transcript")
     current_sec = None
     for block in grouped_blocks:
         if block["section"] != current_sec:
             current_sec = block["section"]
             builder.add_h2(current_sec)
         t_str = f"[{sec_to_hms(block['start'])} – {sec_to_hms(block['end'])}] {block['speaker']}: "
-        body_txt = " ".join(block["texts"])
-        builder.add_bullet(body_txt, bold_prefix=t_str)
+        builder.add_bullet(" ".join(block["texts"]), bold_prefix=t_str)
+
+    builder.add_h1("2. Pipeline Execution Timing & Telemetry")
+    builder.add_styled_table(
+        ["Pipeline Stage", "Elapsed Time", "% of Total Wall Time"],
+        timing_rows,
+        [3.4, 1.8, 1.6],
+        font_size_pt=8.5,
+    )
 
     builder.save(output_docx_path)
     return output_docx_path

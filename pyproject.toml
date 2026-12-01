@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "audio-data-transcription-toolkit"
-version = "2.2.0"
+version = "2.3.0"
 description = "A tool for making audio transcriptions and report summaries off audio recordings from audio (.wav, .mp3, .mp4, etc.) recordings"
 readme = "README.md"
 license = { text = "MIT" }

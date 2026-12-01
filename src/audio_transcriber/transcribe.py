@@ -37,6 +37,11 @@ from .postprocess import (
     sec_to_hms,
 )
 from .docx_builder import build_auto_docx_report
+from .summarizer import (
+    ExecutiveSummarizer,
+    LLMConfig,
+    build_manual_prompt_markdown,
+)
 
 DEFAULT_INITIAL_PROMPT = (
     "Technical engineering discussion, software architecture, signal processing, "
@@ -65,6 +70,7 @@ class StageTimings:
     model_load_sec: float = 0.0
     inference_sec: float = 0.0
     postprocess_sec: float = 0.0
+    summarize_sec: float = 0.0
     deliverables_sec: float = 0.0
     total_wall_sec: float = 0.0
 
@@ -97,6 +103,7 @@ class StageTimings:
             "model_load_pct": round(100.0 * self.model_load_sec / tot, 1),
             "inference_pct": round(100.0 * self.inference_sec / tot, 1),
             "postprocess_pct": round(100.0 * self.postprocess_sec / tot, 1),
+            "summarize_pct": round(100.0 * self.summarize_sec / tot, 1),
             "deliverables_pct": round(100.0 * self.deliverables_sec / tot, 1),
         })
         return d
@@ -114,7 +121,8 @@ class StageTimings:
             f"│ {'3. Model Load / Initialization':<40} │ {self.model_load_sec:>13.2f}s │ {d['model_load_pct']:>15.1f}% │",
             f"│ {'4. VAD + ASR Inference':<40} │ {self.inference_sec:>13.2f}s │ {d['inference_pct']:>6.1f}% ({self.inference_x_rt:>5.1f}xRT)│",
             f"│ {'5. Regex Post-Processing & Diarization':<40} │ {self.postprocess_sec:>13.2f}s │ {d['postprocess_pct']:>15.1f}% │",
-            f"│ {'6. Deliverable Output (.txt/.docx/...)':<40} │ {self.deliverables_sec:>13.2f}s │ {d['deliverables_pct']:>15.1f}% │",
+            f"│ {'6. Offline LLM Executive Synthesis':<40} │ {self.summarize_sec:>13.2f}s │ {d['summarize_pct']:>15.1f}% │",
+            f"│ {'7. Deliverable Output (.txt/.docx/...)':<40} │ {self.deliverables_sec:>13.2f}s │ {d['deliverables_pct']:>15.1f}% │",
             "├" + "─" * 42 + "┼" + "─" * 16 + "┼" + "─" * 18 + "┤",
             f"│ {'TOTAL END-TO-END WALL TIME':<40} │ {self.total_wall_sec:>13.2f}s │ {self.speedup_x_rt:>9.1f}x RT    │",
             "├" + "─" * 42 + "┴" + "─" * 16 + "┴" + "─" * 18 + "┤",
@@ -131,8 +139,10 @@ class FileTranscriptionResult:
     raw_stream_path: str
     transcript_txt_path: str
     docx_path: Optional[str] = None
+    prompt_md_path: Optional[str] = None
     srt_path: Optional[str] = None
     json_path: Optional[str] = None
+    executive_summary_used: Optional[str] = None
     segment_count: int = 0
     word_count: int = 0
     timings: StageTimings = field(default_factory=StageTimings)
@@ -354,6 +364,8 @@ class TranscriberEngine:
         mix_all_audio_streams: bool = False,
         initial_prompt: Optional[str] = DEFAULT_INITIAL_PROMPT,
         replacements: Sequence[Tuple[str, str]] = DEFAULT_TECHNICAL_REPLACEMENTS,
+        llm_config: Optional[LLMConfig] = None,
+        include_raw_transcript_in_docx: bool = False,
         log_fn: Optional[Callable[[str], None]] = None,
     ):
         self.model_size = model_size
@@ -367,6 +379,8 @@ class TranscriberEngine:
         self.initial_prompt = initial_prompt
         self.replacements = replacements
         self.compiled_replacements = compile_replacements(replacements)
+        self.llm_config = llm_config or LLMConfig()
+        self.include_raw_transcript_in_docx = include_raw_transcript_in_docx
         self.log_fn = log_fn or (lambda msg: print(msg, flush=True))
 
         self.hardware: HardwareProfile = detect_hardware_profile(
@@ -748,6 +762,23 @@ class TranscriberEngine:
             + deliverables_sec
         )
 
+        executive_summary = None
+        summarize_sec = 0.0
+        prompt_md_path: Optional[str] = None
+        if docx_path and cleaned_segments:
+            t_sum0 = time.perf_counter()
+            summarizer = ExecutiveSummarizer(config=self.llm_config, log_fn=self._log)
+            executive_summary = summarizer.synthesize(
+                audio_filename=os.path.basename(audio_abs),
+                segments=cleaned_segments,
+                duration_sec=audio_duration_sec,
+            )
+            summarize_sec = time.perf_counter() - t_sum0
+            if executive_summary is None:
+                prompt_md_path = os.path.join(base_dir, f"{stem_name}-Executive-Summary-Prompt.md")
+                with open(prompt_md_path, "w", encoding="utf-8") as pf:
+                    pf.write(build_manual_prompt_markdown(os.path.basename(audio_abs), cleaned_segments))
+
         timings = StageTimings(
             file_size_mb=file_size_mb,
             container_info=probe_info.summary_str(),
@@ -758,8 +789,9 @@ class TranscriberEngine:
             model_load_sec=amortized_model_load,
             inference_sec=inference_sec,
             postprocess_sec=postprocess_sec,
+            summarize_sec=summarize_sec,
             deliverables_sec=deliverables_sec,
-            total_wall_sec=total_wall_sec,
+            total_wall_sec=total_wall_sec + summarize_sec,
         )
 
         if docx_path:
@@ -771,6 +803,10 @@ class TranscriberEngine:
                 grouped_blocks=grouped_blocks,
                 timings=timings.to_dict(),
                 hardware_summary=self.hardware.summary_line(),
+                executive_summary=executive_summary,
+                transcript_txt_path=txt_path,
+                prompt_md_path=prompt_md_path,
+                include_raw_transcript=self.include_raw_transcript_in_docx,
             )
             extra_docx_sec = time.perf_counter() - t_d0
             timings.deliverables_sec += extra_docx_sec
@@ -785,6 +821,7 @@ class TranscriberEngine:
                     "model_size": self.model_size,
                     "enhance_speech": self.enhance_speech,
                     "hardware": self.hardware.to_dict(),
+                    "executive_summary": executive_summary.to_dict() if executive_summary else None,
                 },
                 timings=timings.to_dict(),
                 segments=cleaned_segments,
@@ -796,8 +833,10 @@ class TranscriberEngine:
             raw_stream_path=raw_path,
             transcript_txt_path=txt_path,
             docx_path=docx_path,
+            prompt_md_path=prompt_md_path,
             srt_path=srt_path,
             json_path=json_path,
+            executive_summary_used=executive_summary.llm_backend_used if executive_summary else None,
             segment_count=len(cleaned_segments),
             word_count=word_count,
             timings=timings,

@@ -36,6 +36,14 @@ from .postprocess import (
     sec_to_hms,
 )
 from .docx_builder import MeetingReportBuilder, build_auto_docx_report
+from .summarizer import (
+    LOCAL_LLM_CATALOG,
+    ExecutiveReportData,
+    ExecutiveSummarizer,
+    LLMConfig,
+    build_manual_prompt_markdown,
+    probe_local_llm_backends,
+)
 
 __all__ = [
     "SUPPORTED_MEDIA_EXTENSIONS",
@@ -64,5 +72,11 @@ __all__ = [
     "DEFAULT_DAS_REPLACEMENTS",
     "MeetingReportBuilder",
     "build_auto_docx_report",
+    "LOCAL_LLM_CATALOG",
+    "LLMConfig",
+    "ExecutiveReportData",
+    "ExecutiveSummarizer",
+    "probe_local_llm_backends",
+    "build_manual_prompt_markdown",
 ]
-__version__ = "2.1.0"
+__version__ = "2.3.0"
