@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -196,6 +197,89 @@ def _query_ollama_tags(base_url: str, timeout_sec: float = 1.0) -> Optional[List
         return None
 
 
+OLLAMA_WINDOWS_PORTABLE_ZIP_URL = (
+    "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
+)
+
+
+def _install_ollama_portable_windows(log: Callable[[str], None]) -> Optional[str]:
+    """
+    Download and extract the official standalone Ollama portable Windows ZIP directly into
+    %LocalAppData%\\Programs\\Ollama (no admin rights, no UAC prompt, no silent winget hang)
+    with live MB / percentage progress logging.
+    """
+    local_app = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    install_dir = os.path.join(local_app, "Programs", "Ollama")
+    os.makedirs(install_dir, exist_ok=True)
+    target_exe = os.path.join(install_dir, "ollama.exe")
+    if os.path.isfile(target_exe):
+        return target_exe
+
+    zip_part = os.path.join(install_dir, "ollama-windows-amd64.zip.part")
+    log(
+        "[Summary] Downloading official Ollama portable Windows runtime (~1.6 GB, one-time per-user install, "
+        "no admin required)..."
+    )
+    try:
+        req = urllib.request.Request(
+            OLLAMA_WINDOWS_PORTABLE_ZIP_URL,
+            headers={"User-Agent": "Audio-Data-Transcription-Toolkit/2.3"},
+        )
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            last_pct = -10.0
+            last_t = time.perf_counter()
+            with open(zip_part, "wb") as out_f:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.perf_counter()
+                    if total > 0:
+                        pct = 100.0 * downloaded / total
+                        if (pct - last_pct) >= 5.0 or (now - last_t) >= 4.0 or pct >= 99.9:
+                            log(
+                                f"[Summary] Downloading Ollama runtime: {pct:5.1f}% "
+                                f"({downloaded / 1048576.0:,.1f} / {total / 1048576.0:,.1f} MB)"
+                            )
+                            last_pct = pct
+                            last_t = now
+                    elif (now - last_t) >= 4.0:
+                        log(f"[Summary] Downloading Ollama runtime: {downloaded / 1048576.0:,.1f} MB...")
+                        last_t = now
+
+        log(f"[Summary] Extracting Ollama portable runtime to {install_dir}...")
+        with zipfile.ZipFile(zip_part, "r") as zf:
+            # Guard against zip-slip path traversal
+            dest_real = os.path.realpath(install_dir)
+            for member in zf.infolist():
+                member_dest = os.path.realpath(os.path.join(install_dir, member.filename))
+                if not member_dest.startswith(dest_real + os.sep) and member_dest != dest_real:
+                    raise RuntimeError(f"Unsafe archive entry rejected: {member.filename}")
+            zf.extractall(install_dir)
+        try:
+            os.remove(zip_part)
+        except OSError:
+            pass
+
+        if os.path.isfile(target_exe):
+            log(f"[Summary] Ollama portable runtime ready at {target_exe}.")
+            return target_exe
+        log("[Summary] Extraction finished, but ollama.exe was not found in archive.")
+        return None
+    except Exception as e:
+        log(f"[Summary] Portable Ollama download/extract failed ({e}). You can install manually from https://ollama.com/download")
+        try:
+            if os.path.exists(zip_part):
+                os.remove(zip_part)
+        except OSError:
+            pass
+        return None
+
+
 def ensure_ollama_server_running(
     base_url: str = "http://127.0.0.1:11434",
     auto_install: bool = True,
@@ -205,8 +289,9 @@ def ensure_ollama_server_running(
     Ensure the local Ollama daemon is running on `base_url`.
     1. If already responding on `/api/tags`, returns installed models immediately.
     2. If `ollama` binary is installed, spawns `ollama serve` detached and waits up to 15s.
-    3. If `ollama` is not installed and `auto_install=True`, attempts per-user install via
-       `winget` (Windows, no admin required) or `brew` (macOS), then starts `ollama serve`.
+    3. If `ollama` is not installed and `auto_install=True`, downloads the official portable
+       Ollama ZIP on Windows (live MB/% progress, zero admin/winget hang) or installs via
+       Homebrew on macOS, then starts `ollama serve`.
     """
     log = log_fn or (lambda m: print(m, flush=True))
     url = _validate_local_url(base_url)
@@ -218,29 +303,12 @@ def ensure_ollama_server_running(
     ollama_bin = _find_ollama_executable()
     if not ollama_bin and auto_install:
         sys_name = platform.system()
-        if sys_name == "Windows" and shutil.which("winget"):
-            log("[Summary] Ollama not found locally. Installing Ollama (per-user via winget, no admin required)...")
-            try:
-                proc = subprocess.run(
-                    [
-                        "winget", "install", "--id", "Ollama.Ollama", "-e",
-                        "--silent", "--accept-source-agreements", "--accept-package-agreements",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-                if proc.returncode == 0:
-                    log("[Summary] Ollama installed successfully via winget.")
-                else:
-                    log(f"[Summary] winget install exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
-            except Exception as e:
-                log(f"[Summary] Automatic Ollama install failed ({e}). Download manually from https://ollama.com/download")
-            ollama_bin = _find_ollama_executable()
+        if sys_name == "Windows":
+            ollama_bin = _install_ollama_portable_windows(log)
         elif sys_name == "Darwin" and shutil.which("brew"):
             log("[Summary] Ollama not found locally. Installing Ollama via Homebrew...")
             try:
-                subprocess.run(["brew", "install", "ollama"], capture_output=True, text=True, timeout=300)
+                subprocess.run(["brew", "install", "ollama"], capture_output=True, text=True, timeout=600)
             except Exception as e:
                 log(f"[Summary] Homebrew install failed ({e}). Download manually from https://ollama.com/download")
             ollama_bin = _find_ollama_executable()

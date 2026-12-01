@@ -1,63 +1,43 @@
 @echo off
 setlocal
+cd /d "%~dp0"
 title Install Offline Executive Summary LLMs (Ollama + qwen2.5 + llama3.2)
 color 0B
 
 echo.
 echo  ========================================================================
 echo    Audio Data Transcription Toolkit - 100%% Offline LLM Installer
-echo    Installs Ollama (per-user, no admin) + qwen2.5:3b, qwen2.5:7b, llama3.2:3b
+echo    Installs Portable Ollama (no admin) + qwen2.5:3b, qwen2.5:7b, llama3.2:3b
 echo  ========================================================================
 echo.
 
-set "OLLAMA_BIN="
-where ollama >nul 2>&1
-if not errorlevel 1 set "OLLAMA_BIN=ollama"
-if "%OLLAMA_BIN%"=="" (
-    if exist "%LocalAppData%\Programs\Ollama\ollama.exe" set "OLLAMA_BIN=%LocalAppData%\Programs\Ollama\ollama.exe"
+set "PYTHON_CMD="
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+if not errorlevel 1 set "PYTHON_CMD=python"
+if "%PYTHON_CMD%"=="" (
+    py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+    if not errorlevel 1 set "PYTHON_CMD=py -3"
 )
 
-if "%OLLAMA_BIN%"=="" (
-    echo  [*] Ollama not detected. Installing per-user via winget...
-    where winget >nul 2>&1
-    if errorlevel 1 (
-        color 0C
-        echo  [X] winget not found. Please download Ollama manually from https://ollama.com/download
-        pause
-        exit /b 1
-    )
-    winget install --id Ollama.Ollama -e --accept-source-agreements --accept-package-agreements
-    if exist "%LocalAppData%\Programs\Ollama\ollama.exe" set "OLLAMA_BIN=%LocalAppData%\Programs\Ollama\ollama.exe"
-)
-
-if "%OLLAMA_BIN%"=="" (
+if "%PYTHON_CMD%"=="" (
     color 0C
-    echo  [X] Ollama installation did not finish or is not on PATH yet.
-    echo      Download from https://ollama.com/download and re-run this script.
+    echo  [X] Python 3.10+ not found on PATH.
     pause
     exit /b 1
 )
 
-echo  [OK] Ollama runtime located: %OLLAMA_BIN%
-echo  [*] Starting Ollama background service if not already running...
-start "" /B "%OLLAMA_BIN%" serve >nul 2>&1
-timeout /t 3 /nobreak >nul
-
-echo.
-echo  [*] Pulling 1/3: qwen2.5:3b (Fast CPU laptop default, ~1.9 GB)...
-"%OLLAMA_BIN%" pull qwen2.5:3b
-
-echo.
-echo  [*] Pulling 2/3: qwen2.5:7b (Best Executive Summary quality, ~4.7 GB)...
-"%OLLAMA_BIN%" pull qwen2.5:7b
-
-echo.
-echo  [*] Pulling 3/3: llama3.2:3b (Lightweight Meta alternative, ~2.0 GB)...
-"%OLLAMA_BIN%" pull llama3.2:3b
+%PYTHON_CMD% -c "import os, sys; sys.path.insert(0, os.path.abspath('src')); from audio_transcriber.summarizer import ensure_ollama_server_running, pull_ollama_model; tags = ensure_ollama_server_running(auto_install=True); assert tags is not None, 'Ollama failed to start'; [pull_ollama_model('http://127.0.0.1:11434', m) for m in ('qwen2.5:3b', 'qwen2.5:7b', 'llama3.2:3b')]"
+if errorlevel 1 (
+    color 0C
+    echo.
+    echo  [X] Setup encountered an error. Check the output above.
+    pause
+    exit /b 1
+)
 
 echo.
 echo  ========================================================================
-echo    [OK] All 3 offline Executive Summary LLMs are installed and cached!
+echo    [OK] Portable Ollama + all 3 offline LLMs are installed and ready!
 echo    Launch run-gui.bat to generate 100%% offline Executive Summary .docx reports.
 echo  ========================================================================
 echo.
