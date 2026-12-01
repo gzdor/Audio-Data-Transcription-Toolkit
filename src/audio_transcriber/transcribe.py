@@ -526,6 +526,18 @@ class TranscriberEngine:
 
         return audio, probe_info, decode_sec, enhance_sec, corrupt_count
 
+    def _effective_batch_size(self) -> int:
+        """
+        Cap CPU batch_size for heavy models (medium / large-v3 / large-v3-turbo) to prevent
+        L3 cache / RAM thrashing and long silent stalls before the first batch yields segments.
+        """
+        bs = self.hardware.recommended_batch_size
+        if self.hardware.recommended_device == "cpu":
+            ml = self.model_size.lower()
+            if "large" in ml or "medium" in ml:
+                return min(bs, 4)
+        return bs
+
     def _transcribe_chunk_ct2(
         self,
         chunk_audio: np.ndarray,
@@ -533,11 +545,11 @@ class TranscriberEngine:
         on_segment: Optional[Callable[[SimpleSegment], None]] = None,
     ) -> Tuple[List[SimpleSegment], float]:
         """Run CTranslate2 inference on a single audio array slice."""
-        hw = self.hardware
+        eff_batch = self._effective_batch_size()
         if self.use_batched and self.batched_pipeline is not None:
             segments_iter, info = self.batched_pipeline.transcribe(
                 chunk_audio,
-                batch_size=hw.recommended_batch_size,
+                batch_size=eff_batch,
                 beam_size=1,
                 language="en",
                 without_timestamps=False,
@@ -632,16 +644,19 @@ class TranscriberEngine:
             f"decoded in {decode_sec:.2f}s{corrupt_msg}"
             + (f" | AGC enhanced in {enhance_sec:.2f}s" if self.enhance_speech else "")
         )
+        if progress_callback:
+            progress_callback(0.02, f"Transcribing {os.path.basename(audio_abs)}...")
 
         # Stage 3: VAD + ASR Inference (Multi-worker parallel chunks if num_workers > 1 on CPU)
         t_inf0 = time.perf_counter()
         all_raw_segments: List[SimpleSegment] = []
         speech_duration_sec = 0.0
+        eff_batch = self._effective_batch_size()
 
         if self.pytorch_pipe is not None:
             res = self.pytorch_pipe(
                 audio,
-                batch_size=self.hardware.recommended_batch_size,
+                batch_size=eff_batch,
                 return_timestamps=True,
             )
             for ch in res.get("chunks", []):
@@ -662,20 +677,59 @@ class TranscriberEngine:
                 chunks = _split_audio_at_silence_boundaries(audio, num_chunks=num_workers, sr=16000)
                 self._log(
                     f"[ASR] Dispatching {len(chunks)} parallel audio chunks across "
-                    f"{num_workers} CTranslate2 workers ({self.hardware.recommended_cpu_threads} threads/worker)..."
+                    f"{num_workers} CTranslate2 workers ({self.hardware.recommended_cpu_threads} threads/worker, "
+                    f"batch_size={eff_batch})..."
                 )
+                prog_lock = threading.Lock()
+                chunk_done_sec = [0.0] * len(chunks)
+                last_log_t = [t_inf0]
+                seg_total = [0]
+
+                def _make_chunk_cb(c_idx: int, c_offset: float, c_dur: float):
+                    def _cb(s_obj: SimpleSegment):
+                        rel_pos = max(0.0, min(c_dur, s_obj.end - c_offset))
+                        now = time.perf_counter()
+                        with prog_lock:
+                            if rel_pos > chunk_done_sec[c_idx]:
+                                chunk_done_sec[c_idx] = rel_pos
+                            seg_total[0] += 1
+                            total_done = sum(chunk_done_sec)
+                            frac = min(0.99, max(0.02, total_done / max(audio_duration_sec, 1.0)))
+                            el = max(now - t_inf0, 1e-4)
+                            speed = total_done / el
+                            should_log = (now - last_log_t[0]) >= 10.0 or seg_total[0] % 25 == 0
+                            if should_log:
+                                last_log_t[0] = now
+                        if progress_callback:
+                            progress_callback(frac, f"ASR {frac * 100.0:.1f}% ({speed:.1f}x RT)")
+                        if should_log:
+                            self._log(
+                                f"  [ASR] {frac * 100.0:5.1f}% | {sec_to_hms(total_done)} / "
+                                f"{sec_to_hms(audio_duration_sec)} | {seg_total[0]} segs | {speed:.1f}x RT"
+                            )
+
+                    return _cb
+
                 with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
                     futures = [
-                        pool.submit(self._transcribe_chunk_ct2, c_audio, c_offset, None)
-                        for c_offset, c_audio in chunks
+                        pool.submit(
+                            self._transcribe_chunk_ct2,
+                            c_audio,
+                            c_offset,
+                            _make_chunk_cb(i, c_offset, len(c_audio) / 16000.0),
+                        )
+                        for i, (c_offset, c_audio) in enumerate(chunks)
                     ]
                     for idx, fut in enumerate(futures, start=1):
                         c_segs, c_speech_dur = fut.result()
                         all_raw_segments.extend(c_segs)
                         speech_duration_sec += c_speech_dur
+                        with prog_lock:
+                            chunk_done_sec[idx - 1] = len(chunks[idx - 1][1]) / 16000.0
+                            total_done = sum(chunk_done_sec)
                         if progress_callback:
                             progress_callback(
-                                idx / float(len(chunks)),
+                                min(0.99, total_done / max(audio_duration_sec, 1.0)),
                                 f"Completed worker chunk {idx}/{len(chunks)} ({len(c_segs)} segments)",
                             )
                 all_raw_segments.sort(key=lambda s: s.start)

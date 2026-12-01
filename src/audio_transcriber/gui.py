@@ -1455,9 +1455,10 @@ def create_web_server(
 
                         def _prog(f_idx: int, tot: int, frac: float, msg: str):
                             pct = ((f_idx - 1 + frac) / max(1, tot)) * 100.0
+                            detail = f" — {msg}" if msg else ""
                             with lock:
                                 state["pct"] = round(pct, 1)
-                                state["status"] = f"Transcribing file {f_idx}/{tot} ({pct:.1f}%)"
+                                state["status"] = f"File {f_idx}/{tot} ({pct:.1f}%){detail}"
 
                         summary = engine.transcribe_batch(
                             inputs=inputs,
