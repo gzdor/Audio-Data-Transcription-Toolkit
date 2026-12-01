@@ -3,25 +3,30 @@
 Modern Local Web Application & Desktop GUI for the Audio Data Transcription Toolkit.
 
 Default mode launches a sleek, zero-dependency Local Web Application in your browser
-(`http://127.0.0.1:8765`) with native OS file/folder pickers, local model cache detection,
-interactive deliverable cards (open .docx in Word, preview .txt transcript in-app, open
-output folder), dark/light themes, and live stage timing telemetry.
+(`http://127.0.0.1:8765`) with:
+  - Strict localhost-only Host, Origin, and per-session CSRF token (`X-ADTT-Token`) protection
+  - Session-scoped file allowlists for deliverable reading and OS opening
+  - Process-isolated native OS file/folder pickers (safe across Windows, macOS, and Linux)
+  - Local HuggingFace model cache detection (`HF_HUB_CACHE` / `HF_HOME` aware)
+  - Dark/light themes, interactive deliverable cards, and live stage timing telemetry
 
 Pass `--desktop` to launch the legacy native `tkinter` window instead.
 """
 
 import argparse
+import hmac
 import json
 import os
 import pathlib
 import platform
 import queue
-import socket
+import secrets
 import subprocess
+import sys
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .audio_io import SUPPORTED_MEDIA_EXTENSIONS
 from .hardware import detect_hardware_profile
@@ -30,6 +35,8 @@ from .transcribe import (
     TranscriberEngine,
     resolve_audio_inputs,
 )
+
+MAX_JSON_BODY_BYTES = 1_048_576  # 1 MB request body cap
 
 MODEL_CATALOG = [
     {
@@ -75,16 +82,24 @@ MODEL_CATALOG = [
 ]
 
 
+def _get_hf_hub_cache_dir() -> pathlib.Path:
+    """Resolve the active HuggingFace hub cache directory respecting HF_HUB_CACHE / HF_HOME."""
+    if os.environ.get("HF_HUB_CACHE"):
+        return pathlib.Path(os.environ["HF_HUB_CACHE"]).expanduser()
+    if os.environ.get("HF_HOME"):
+        return pathlib.Path(os.environ["HF_HOME"]).expanduser() / "hub"
+    return pathlib.Path.home() / ".cache" / "huggingface" / "hub"
+
+
 def _detect_cached_models() -> Dict[str, bool]:
-    """Check which Whisper models are already cached in ~/.cache/huggingface/hub."""
+    """Check which Whisper models are already cached in the local HuggingFace hub cache."""
     cached: Dict[str, bool] = {}
-    hf_hub = pathlib.Path.home() / ".cache" / "huggingface" / "hub"
+    hf_hub = _get_hf_hub_cache_dir()
     existing_dirs: List[str] = []
     try:
         if hf_hub.exists():
             for d in hf_hub.iterdir():
                 if d.is_dir():
-                    # Consider cached if snapshots folder has files
                     snaps = d / "snapshots"
                     if snaps.exists() and any(snaps.iterdir()):
                         existing_dirs.append(d.name.lower())
@@ -97,64 +112,59 @@ def _detect_cached_models() -> Dict[str, bool]:
     return cached
 
 
-def _pick_open_port(preferred: int = 8765) -> int:
-    """Return `preferred` if bindable on 127.0.0.1, otherwise pick an ephemeral localhost port."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        try:
-            s.bind(("127.0.0.1", preferred))
-            return preferred
-        except OSError:
-            pass
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def _native_browse_files() -> List[str]:
-    """Open a native OS multi-file picker dialog (runs safely on a hidden topmost tkinter root)."""
-    import tkinter as tk
-    from tkinter import filedialog
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        root.attributes("-topmost", True)
-    except Exception:
-        pass
+def _run_tk_picker_subprocess(mode: str, title: str = "") -> List[str]:
+    """
+    Launch a native OS file/folder dialog inside a short-lived isolated subprocess so Tcl/Tk
+    always executes on the subprocess's main thread (prevents macOS AppKit crashes and
+    Windows/Linux Tcl_AsyncDelete / concurrent threading deadlocks).
+    """
     ext_glob = " ".join(f"*{ext}" for ext in SUPPORTED_MEDIA_EXTENSIONS)
-    paths = filedialog.askopenfilenames(
-        parent=root,
-        title="Select Audio or Video Recordings",
-        filetypes=[
-            ("Audio & Video Media", ext_glob),
-            ("Audio Files", "*.wav *.mp3 *.m4a *.aac *.flac *.ogg *.opus *.wma *.aiff"),
-            ("Video Files", "*.mp4 *.mkv *.mov *.webm *.avi *.mpeg *.mpg *.m4v *.wmv"),
-            ("All Files", "*.*"),
-        ],
+    script = (
+        "import json, os, sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "mode, title, ext_glob = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "try:\n"
+        "    root.attributes('-topmost', True)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "if mode == 'files':\n"
+        "    res = list(filedialog.askopenfilenames(\n"
+        "        parent=root,\n"
+        "        title=title or 'Select Audio or Video Recordings',\n"
+        "        filetypes=[\n"
+        "            ('Audio & Video Media', ext_glob),\n"
+        "            ('Audio Files', '*.wav *.mp3 *.m4a *.aac *.flac *.ogg *.opus *.wma *.aiff'),\n"
+        "            ('Video Files', '*.mp4 *.mkv *.mov *.webm *.avi *.mpeg *.mpg *.m4v *.wmv'),\n"
+        "            ('All Files', '*.*'),\n"
+        "        ],\n"
+        "    ))\n"
+        "    out = [os.path.abspath(p) for p in res]\n"
+        "else:\n"
+        "    folder = filedialog.askdirectory(parent=root, title=title or 'Select Folder')\n"
+        "    out = [os.path.abspath(folder)] if folder else []\n"
+        "root.destroy()\n"
+        "print(json.dumps(out))\n"
     )
-    root.destroy()
-    return [os.path.abspath(p) for p in paths]
-
-
-def _native_browse_folder(title: str = "Select Folder") -> str:
-    """Open a native OS folder picker dialog."""
-    import tkinter as tk
-    from tkinter import filedialog
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        root.attributes("-topmost", True)
-    except Exception:
-        pass
-    folder = filedialog.askdirectory(parent=root, title=title)
-    root.destroy()
-    return os.path.abspath(folder) if folder else ""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, mode, title, ext_glob],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "Dialog process failed").strip()
+        raise RuntimeError(err)
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    return list(json.loads(lines[-1]))
 
 
 def _open_path_in_os(target_path: str):
-    """Open a local file or folder in the user's native OS viewer (Explorer / Finder / xdg-open)."""
-    abs_p = os.path.abspath(target_path)
+    """Open an allowlisted local file or folder in the user's native OS viewer."""
+    abs_p = os.path.realpath(target_path)
     if not os.path.exists(abs_p):
         raise FileNotFoundError(f"Path does not exist: {abs_p}")
     sys_name = platform.system()
@@ -243,7 +253,6 @@ WEB_HTML = r"""<!DOCTYPE html>
     min-height: 100vh;
     line-height: 1.45;
   }
-  /* Top Navigation Bar */
   .navbar {
     position: sticky; top: 0; z-index: 30;
     backdrop-filter: blur(14px);
@@ -282,7 +291,6 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
   .theme-btn:hover { border-color: var(--accent); transform: translateY(-1px); }
 
-  /* Main Layout */
   .shell { max-width: 1280px; margin: 22px auto 40px; padding: 0 24px; display: flex; flex-direction: column; gap: 18px; }
   .grid-2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; align-items: start; }
   @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
@@ -309,7 +317,6 @@ WEB_HTML = r"""<!DOCTYPE html>
     font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
   }
 
-  /* Buttons */
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 7px;
     padding: 8px 14px; border-radius: 9px; font-size: 13px; font-weight: 600;
@@ -329,7 +336,6 @@ WEB_HTML = r"""<!DOCTYPE html>
   .btn-ghost:hover:not(:disabled) { color: var(--text); background: var(--accent-soft); }
   .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
 
-  /* Queue / Dropzone */
   .dropzone {
     border: 1.5px dashed var(--border);
     border-radius: 12px;
@@ -375,7 +381,6 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
   .rm-btn:hover { background: rgba(239,68,68,0.16); color: var(--danger); }
 
-  /* Model Selector Cards */
   .model-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 8px; margin-bottom: 14px; }
   .model-card {
     border: 1px solid var(--border); border-radius: 10px; padding: 10px 11px;
@@ -395,7 +400,6 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
   .model-sub { font-size: 11px; color: var(--text-muted); }
 
-  /* Toggle Switches */
   .toggles-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
   @media (max-width: 600px) { .toggles-grid { grid-template-columns: 1fr; } }
   .toggle-row {
@@ -417,7 +421,6 @@ WEB_HTML = r"""<!DOCTYPE html>
   .switch input:checked + .slider { background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
   .switch input:checked + .slider:before { transform: translateX(17px); }
 
-  /* Advanced Drawer */
   details.adv {
     border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--bg-input);
   }
@@ -428,10 +431,7 @@ WEB_HTML = r"""<!DOCTYPE html>
   @media (max-width: 720px) { .adv-grid { grid-template-columns: repeat(2, 1fr); } }
   .field-lbl { display: block; font-size: 11px; font-weight: 600; color: var(--text-muted); margin-bottom: 4px; }
 
-  /* Run Bar & Progress */
-  .run-bar {
-    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
-  }
+  .run-bar { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
   .prog-container { flex: 1; min-width: 240px; }
   .prog-header { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 600; margin-bottom: 6px; }
   .prog-track {
@@ -452,7 +452,6 @@ WEB_HTML = r"""<!DOCTYPE html>
     100% { transform: translateX(320%); }
   }
 
-  /* Deliverables Cards */
   .results-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; margin-bottom: 14px; }
   .result-card {
     border: 1px solid rgba(16, 185, 129, 0.3);
@@ -465,7 +464,6 @@ WEB_HTML = r"""<!DOCTYPE html>
   .result-stats { font-size: 11.5px; color: var(--text-muted); }
   .result-actions { display: flex; gap: 7px; flex-wrap: wrap; }
 
-  /* Console */
   .console-box {
     background: var(--console-bg); color: #cbd5e1;
     border: 1px solid var(--border); border-radius: 11px;
@@ -478,7 +476,6 @@ WEB_HTML = r"""<!DOCTYPE html>
   .log-warn { color: #fbbf24; }
   .log-err { color: #f87171; }
 
-  /* Transcript Reader Modal */
   .modal-backdrop {
     position: fixed; inset: 0; background: rgba(2, 6, 23, 0.75); backdrop-filter: blur(6px);
     display: none; align-items: center; justify-content: center; z-index: 60; padding: 24px;
@@ -525,7 +522,6 @@ WEB_HTML = r"""<!DOCTYPE html>
 
 <main class="shell">
   <div class="grid-2">
-    <!-- Left Card: Input Media Queue -->
     <section class="card">
       <div class="card-header">
         <h2 class="card-title"><span class="step-badge">1</span> Media Queue</h2>
@@ -547,7 +543,7 @@ WEB_HTML = r"""<!DOCTYPE html>
         <div class="queue-list" id="queue-list">
           <div class="queue-empty">
             No recordings queued yet.<br>
-            Click <strong>＋ Add Media Files</strong> or <strong>📁 Add Folder</strong> to select `.wav`, `.mp3`, `.mp4`, `.m4a`, `.flac`, `.ogg`, `.mkv`, or `.mov` recordings.
+            Click <strong>＋ Add Media Files</strong> or <strong>📁 Add Folder</strong> to select <code>.wav</code>, <code>.mp3</code>, <code>.mp4</code>, <code>.m4a</code>, <code>.flac</code>, <code>.ogg</code>, <code>.mkv</code>, or <code>.mov</code> recordings.
           </div>
         </div>
       </div>
@@ -561,7 +557,6 @@ WEB_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- Right Card: Model, Options & Hardware -->
     <section class="card">
       <div class="card-header">
         <h2 class="card-title"><span class="step-badge">2</span> Whisper Model &amp; Deliverables</h2>
@@ -664,7 +659,6 @@ WEB_HTML = r"""<!DOCTYPE html>
     </section>
   </div>
 
-  <!-- Action & Progress Bar -->
   <section class="card">
     <div class="run-bar">
       <button class="btn btn-primary" id="btn-run">▶ Start Transcription</button>
@@ -680,7 +674,6 @@ WEB_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- Completed Deliverables (shown dynamically) -->
   <section class="card" id="results-card" style="display:none;">
     <div class="card-header">
       <h2 class="card-title"><span class="step-badge">✓</span> Generated Deliverables &amp; Executive Reports</h2>
@@ -689,7 +682,6 @@ WEB_HTML = r"""<!DOCTYPE html>
     <div class="results-grid" id="results-grid"></div>
   </section>
 
-  <!-- Live Telemetry Console -->
   <section class="card">
     <div class="card-header">
       <h2 class="card-title"><span class="step-badge">3</span> Live Transcription Stream &amp; Stage Timing Telemetry</h2>
@@ -702,7 +694,6 @@ WEB_HTML = r"""<!DOCTYPE html>
   </section>
 </main>
 
-<!-- Transcript Preview Modal -->
 <div class="modal-backdrop" id="modal-bg">
   <div class="modal">
     <div class="modal-head">
@@ -717,9 +708,33 @@ WEB_HTML = r"""<!DOCTYPE html>
 </div>
 
 <script>
+  const API_TOKEN = __SESSION_TOKEN_JSON__;
   let queuedFiles = [];
+  let latestResults = [];
   let selectedModel = "base.en";
   let lastLogCount = 0;
+  let lastResultsSig = "";
+  let lastModelsSig = "";
+
+  async function apiFetch(url, options = {}) {
+    const headers = Object.assign({ "X-ADTT-Token": API_TOKEN }, options.headers || {});
+    const res = await fetch(url, Object.assign({}, options, { headers }));
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
 
   // Theme Toggle
   const rootEl = document.documentElement;
@@ -752,16 +767,21 @@ WEB_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="file-right">
           <span class="file-size">${f.size_mb > 0 ? f.size_mb.toFixed(1) + " MB" : ""}</span>
-          <button class="rm-btn" onclick="removeFile(${idx})" title="Remove">×</button>
+          <button type="button" class="rm-btn" data-remove-idx="${idx}" title="Remove">×</button>
         </div>
       </div>
     `).join("");
   }
 
-  function removeFile(idx) {
-    queuedFiles.splice(idx, 1);
-    renderQueue();
-  }
+  document.getElementById("queue-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-remove-idx]");
+    if (!btn) return;
+    const idx = parseInt(btn.getAttribute("data-remove-idx"), 10);
+    if (!Number.isNaN(idx)) {
+      queuedFiles.splice(idx, 1);
+      renderQueue();
+    }
+  });
 
   function addFileItems(items) {
     const existing = new Set(queuedFiles.map(f => f.path));
@@ -774,25 +794,30 @@ WEB_HTML = r"""<!DOCTYPE html>
     renderQueue();
   }
 
-  function escapeHtml(s) {
-    return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
-  }
+  let modelCatalogCache = [];
+  let modelCachedMap = {};
 
-  function renderModels(catalog, cachedMap) {
+  function renderModels(catalog, cachedMap, force = false) {
+    const sig = JSON.stringify({ selectedModel, cachedMap, n: catalog.length });
+    if (!force && sig === lastModelsSig) return;
+    lastModelsSig = sig;
     const grid = document.getElementById("model-grid");
     grid.innerHTML = catalog.map(m => `
-      <button type="button" class="model-card ${m.id === selectedModel ? "active" : ""}" onclick="selectModel('${m.id}')">
+      <button type="button" class="model-card ${m.id === selectedModel ? "active" : ""}" data-model-id="${escapeHtml(m.id)}">
         <div class="model-top">
-          <span class="model-name">${m.label}</span>
+          <span class="model-name">${escapeHtml(m.label)}</span>
           ${cachedMap[m.id] ? '<span class="cached-tag">Cached</span>' : ''}
         </div>
-        <div class="model-sub">${m.size} • ${m.speed}</div>
+        <div class="model-sub">${escapeHtml(m.size)} • ${escapeHtml(m.speed)}</div>
       </button>
     `).join("");
   }
 
-  let modelCatalogCache = [];
-  let modelCachedMap = {};
+  document.getElementById("model-grid").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-model-id]");
+    if (!card) return;
+    selectModel(card.getAttribute("data-model-id"));
+  });
 
   function selectModel(id) {
     selectedModel = id;
@@ -800,42 +825,48 @@ WEB_HTML = r"""<!DOCTYPE html>
     if (m) {
       document.getElementById("model-hint").textContent = `${m.label} (${m.size})${modelCachedMap[id] ? " • Ready on disk" : " • Downloads once"}`;
     }
-    renderModels(modelCatalogCache, modelCachedMap);
+    renderModels(modelCatalogCache, modelCachedMap, true);
   }
 
   async function loadInfo() {
-    const res = await fetch("/api/info");
-    const d = await res.json();
-    document.getElementById("hw-pill").textContent = d.hardware_short;
-    document.getElementById("hw-pill").title = d.hardware_summary;
-    document.getElementById("opt-workers").value = d.recommended_num_workers;
-    document.getElementById("opt-threads").value = d.recommended_cpu_threads;
-    document.getElementById("opt-batch").value = d.recommended_batch_size;
-    document.getElementById("opt-prompt").value = d.default_prompt;
-    modelCatalogCache = d.models;
-    modelCachedMap = d.cached_models;
-    selectModel(selectedModel);
-    if (d.initial_files && d.initial_files.length) {
-      addFileItems(d.initial_files);
+    try {
+      const d = await apiFetch("/api/info");
+      document.getElementById("hw-pill").textContent = d.hardware_short;
+      document.getElementById("hw-pill").title = d.hardware_summary;
+      document.getElementById("opt-workers").value = d.recommended_num_workers;
+      document.getElementById("opt-threads").value = d.recommended_cpu_threads;
+      document.getElementById("opt-batch").value = d.recommended_batch_size;
+      document.getElementById("opt-prompt").value = d.default_prompt;
+      modelCatalogCache = d.models;
+      modelCachedMap = d.cached_models;
+      selectModel(selectedModel);
+      if (d.initial_files && d.initial_files.length) {
+        addFileItems(d.initial_files);
+      }
+    } catch (err) {
+      document.getElementById("hw-pill").textContent = "Initialization error: " + err.message;
     }
   }
 
   document.getElementById("btn-browse-files").onclick = async () => {
-    const res = await fetch("/api/browse-files", { method: "POST" });
-    const d = await res.json();
-    if (d.files && d.files.length) addFileItems(d.files);
+    try {
+      const d = await apiFetch("/api/browse-files", { method: "POST" });
+      if (d.files && d.files.length) addFileItems(d.files);
+    } catch (err) { alert("File picker error: " + err.message); }
   };
 
   document.getElementById("btn-browse-folder").onclick = async () => {
-    const res = await fetch("/api/browse-folder", { method: "POST" });
-    const d = await res.json();
-    if (d.files && d.files.length) addFileItems(d.files);
+    try {
+      const d = await apiFetch("/api/browse-folder", { method: "POST" });
+      if (d.files && d.files.length) addFileItems(d.files);
+    } catch (err) { alert("Folder picker error: " + err.message); }
   };
 
   document.getElementById("btn-browse-out").onclick = async () => {
-    const res = await fetch("/api/browse-output-dir", { method: "POST" });
-    const d = await res.json();
-    if (d.path) document.getElementById("output-dir").value = d.path;
+    try {
+      const d = await apiFetch("/api/browse-output-dir", { method: "POST" });
+      if (d.path) document.getElementById("output-dir").value = d.path;
+    } catch (err) { alert("Output folder picker error: " + err.message); }
   };
 
   document.getElementById("btn-clear-queue").onclick = () => {
@@ -847,17 +878,20 @@ WEB_HTML = r"""<!DOCTYPE html>
     const inp = document.getElementById("manual-path");
     const val = inp.value.trim().replace(/^["']|["']$/g, "");
     if (!val) return;
-    const res = await fetch("/api/resolve-path", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: val }),
-    });
-    const d = await res.json();
-    if (d.files && d.files.length) {
-      addFileItems(d.files);
-      inp.value = "";
-    } else {
-      alert("No supported audio/video files found at: " + val);
+    try {
+      const d = await apiFetch("/api/resolve-path", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: val }),
+      });
+      if (d.files && d.files.length) {
+        addFileItems(d.files);
+        inp.value = "";
+      } else {
+        alert("No supported audio/video files found at: " + val);
+      }
+    } catch (err) {
+      alert("Could not resolve path: " + err.message);
     }
   }
 
@@ -888,14 +922,14 @@ WEB_HTML = r"""<!DOCTYPE html>
       skip_existing: document.getElementById("opt-skip").checked,
       initial_prompt: document.getElementById("opt-prompt").value.trim(),
     };
-    const res = await fetch("/api/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const txt = await res.text();
-      alert("Could not start job: " + txt);
+    try {
+      await apiFetch("/api/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      alert("Could not start job: " + err.message);
     }
   };
 
@@ -909,51 +943,73 @@ WEB_HTML = r"""<!DOCTYPE html>
   }
 
   function renderResults(results) {
+    const sig = JSON.stringify(results || []);
+    if (sig === lastResultsSig) return;
+    lastResultsSig = sig;
+    latestResults = results || [];
+
     const card = document.getElementById("results-card");
     const grid = document.getElementById("results-grid");
-    if (!results || !results.length) {
+    if (!latestResults.length) {
       card.style.display = "none";
+      grid.innerHTML = "";
       return;
     }
     card.style.display = "block";
-    document.getElementById("results-badge").textContent = `${results.length} completed`;
-    grid.innerHTML = results.map(r => `
+    document.getElementById("results-badge").textContent = `${latestResults.length} completed`;
+    grid.innerHTML = latestResults.map((r, idx) => `
       <div class="result-card">
         <div class="result-top">
           <div>
             <div class="result-title">${escapeHtml(r.name)}</div>
-            <div class="result-stats">${escapeHtml(r.duration_hms)} • ${r.word_count.toLocaleString()} words • ${r.speedup_x_rt.toFixed(1)}x Real-Time (${r.wall_sec.toFixed(1)}s)</div>
+            <div class="result-stats">${escapeHtml(r.duration_hms)} • ${Number(r.word_count).toLocaleString()} words • ${Number(r.speedup_x_rt).toFixed(1)}x Real-Time (${Number(r.wall_sec).toFixed(1)}s)</div>
           </div>
-          <span class="cached-tag">${r.speedup_x_rt.toFixed(1)}x RT</span>
+          <span class="cached-tag">${Number(r.speedup_x_rt).toFixed(1)}x RT</span>
         </div>
         <div class="result-actions">
-          ${r.docx_path ? `<button class="btn btn-sm" onclick="openOsPath(${JSON.stringify(r.docx_path)})">📄 Open Word Report (.docx)</button>` : ""}
-          ${r.transcript_txt_path ? `<button class="btn btn-sm" onclick="previewTranscript(${JSON.stringify(r.transcript_txt_path)}, ${JSON.stringify(r.name)})">👁 View Transcript</button>` : ""}
-          <button class="btn btn-sm btn-ghost" onclick="openOsPath(${JSON.stringify(r.output_dir)})">📁 Open Folder</button>
+          ${r.docx_path ? `<button type="button" class="btn btn-sm" data-action="open-docx" data-idx="${idx}">📄 Open Word Report (.docx)</button>` : ""}
+          ${r.transcript_txt_path ? `<button type="button" class="btn btn-sm" data-action="preview-txt" data-idx="${idx}">👁 View Transcript</button>` : ""}
+          <button type="button" class="btn btn-sm btn-ghost" data-action="open-dir" data-idx="${idx}">📁 Open Folder</button>
         </div>
       </div>
     `).join("");
   }
 
-  async function openOsPath(path) {
-    await fetch("/api/open-path", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path }),
-    });
-  }
+  document.getElementById("results-grid").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-action]");
+    if (!btn) return;
+    const action = btn.getAttribute("data-action");
+    const idx = parseInt(btn.getAttribute("data-idx"), 10);
+    const item = latestResults[idx];
+    if (!item) return;
 
-  async function previewTranscript(path, name) {
-    const res = await fetch("/api/read-file", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path }),
-    });
-    const d = await res.json();
-    document.getElementById("modal-title").textContent = name + " — Transcript";
-    document.getElementById("modal-body").textContent = d.content || "(Empty transcript)";
-    document.getElementById("modal-bg").classList.add("open");
-  }
+    try {
+      if (action === "open-docx" && item.docx_path) {
+        await apiFetch("/api/open-path", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: item.docx_path }),
+        });
+      } else if (action === "open-dir" && item.output_dir) {
+        await apiFetch("/api/open-path", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: item.output_dir }),
+        });
+      } else if (action === "preview-txt" && item.transcript_txt_path) {
+        const d = await apiFetch("/api/read-file", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: item.transcript_txt_path }),
+        });
+        document.getElementById("modal-title").textContent = item.name + " — Transcript";
+        document.getElementById("modal-body").textContent = d.content || "(Empty transcript)";
+        document.getElementById("modal-bg").classList.add("open");
+      }
+    } catch (err) {
+      alert("Action failed: " + err.message);
+    }
+  });
 
   document.getElementById("btn-close-modal").onclick = () => document.getElementById("modal-bg").classList.remove("open");
   document.getElementById("modal-bg").onclick = (e) => { if (e.target.id === "modal-bg") e.target.classList.remove("open"); };
@@ -964,15 +1020,16 @@ WEB_HTML = r"""<!DOCTYPE html>
     navigator.clipboard.writeText(document.getElementById("console-box").innerText);
   };
   document.getElementById("btn-clear-log").onclick = async () => {
-    await fetch("/api/clear-log", { method: "POST" });
-    document.getElementById("console-box").innerHTML = "";
-    lastLogCount = 0;
+    try {
+      await apiFetch("/api/clear-log", { method: "POST" });
+      document.getElementById("console-box").innerHTML = "";
+      lastLogCount = 0;
+    } catch (err) { alert("Clear log failed: " + err.message); }
   };
 
   async function pollStatus() {
     try {
-      const res = await fetch("/api/status");
-      const s = await res.json();
+      const s = await apiFetch("/api/status");
       const btn = document.getElementById("btn-run");
       btn.disabled = s.running;
       btn.textContent = s.running ? "⏳ Transcribing…" : "▶ Start Transcription";
@@ -997,9 +1054,9 @@ WEB_HTML = r"""<!DOCTYPE html>
       renderResults(s.results);
       if (s.cached_models) {
         modelCachedMap = s.cached_models;
-        renderModels(modelCatalogCache, modelCachedMap);
+        renderModels(modelCatalogCache, modelCachedMap, false);
       }
-    } catch (e) {}
+    } catch (_) {}
     setTimeout(pollStatus, 700);
   }
 
@@ -1011,13 +1068,16 @@ WEB_HTML = r"""<!DOCTYPE html>
 """
 
 
-def launch_web_gui(
+def create_web_server(
     port: int = 8765,
     initial_files: Optional[List[str]] = None,
-    open_browser: bool = True,
-):
+) -> Tuple[ThreadingHTTPServer, int, str]:
+    """
+    Create and bind the hardened Local Web App ThreadingHTTPServer on 127.0.0.1.
+    Returns (server, actual_port, session_token).
+    """
     hw = detect_hardware_profile()
-    actual_port = _pick_open_port(port)
+    session_token = secrets.token_urlsafe(32)
     initial_items = (
         [_describe_file_item(f) for f in resolve_audio_inputs(initial_files, recursive=True)]
         if initial_files
@@ -1038,13 +1098,20 @@ def launch_web_gui(
         "results": [],
         "cached_models": _detect_cached_models(),
     }
+    allowed_read_paths: Set[str] = set()
+    allowed_open_paths: Set[str] = set()
     lock = threading.Lock()
+    picker_lock = threading.Lock()
+
+    rendered_html = WEB_HTML.replace("__SESSION_TOKEN_JSON__", json.dumps(session_token)).encode("utf-8")
 
     def _log(msg: str):
         with lock:
             state["logs"].append(msg)
             if len(state["logs"]) > 2000:
                 state["logs"] = state["logs"][-1500:]
+
+    server_port_ref: List[int] = [port]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -1054,24 +1121,65 @@ def launch_web_gui(
             payload = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
 
-        def _read_json(self) -> Dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0:
-                return {}
-            return json.loads(self.rfile.read(length).decode("utf-8"))
+        def _validate_host_and_origin(self, require_token: bool) -> bool:
+            bound_port = server_port_ref[0]
+            allowed_hosts = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
+            host_hdr = (self.headers.get("Host") or "").strip()
+            if host_hdr not in allowed_hosts:
+                self._send_json({"error": "Forbidden: invalid Host header"}, code=403)
+                return False
+
+            origin_hdr = (self.headers.get("Origin") or "").strip()
+            if origin_hdr:
+                allowed_origins = {f"http://127.0.0.1:{bound_port}", f"http://localhost:{bound_port}"}
+                if origin_hdr not in allowed_origins:
+                    self._send_json({"error": "Forbidden: invalid Origin header"}, code=403)
+                    return False
+
+            if require_token:
+                provided = (self.headers.get("X-ADTT-Token") or "").strip()
+                if not provided or not hmac.compare_digest(provided, session_token):
+                    self._send_json({"error": "Forbidden: missing or invalid session token"}, code=403)
+                    return False
+            return True
+
+        def _read_json(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None, "Invalid Content-Length header"
+            if length < 0 or length > MAX_JSON_BODY_BYTES:
+                return None, f"Request body exceeds limit ({MAX_JSON_BODY_BYTES} bytes)"
+            if length == 0:
+                return {}, None
+            try:
+                raw = self.rfile.read(length).decode("utf-8")
+                parsed = json.loads(raw)
+            except Exception as e:
+                return None, f"Malformed JSON payload: {e}"
+            if not isinstance(parsed, dict):
+                return None, "JSON payload must be an object"
+            return parsed, None
 
         def do_GET(self):
+            is_api = self.path.startswith("/api/")
+            if not self._validate_host_and_origin(require_token=is_api):
+                return
+
             if self.path in ("/", "/index.html"):
-                body = WEB_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(rendered_html)))
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(rendered_html)
             elif self.path == "/api/info":
                 self._send_json({
                     "hardware_summary": hw.summary_line(),
@@ -1086,58 +1194,125 @@ def launch_web_gui(
                 })
             elif self.path == "/api/status":
                 with lock:
-                    snap = dict(state)
+                    snap = {
+                        "running": state["running"],
+                        "pct": state["pct"],
+                        "status": state["status"],
+                        "logs": list(state["logs"]),
+                        "results": [dict(r) for r in state["results"]],
+                        "cached_models": dict(state["cached_models"]),
+                    }
                 self._send_json(snap)
             else:
-                self.send_error(404)
+                self._send_json({"error": "Not found"}, code=404)
 
         def do_POST(self):
+            if not self._validate_host_and_origin(require_token=True):
+                return
+
             if self.path == "/api/browse-files":
+                if not picker_lock.acquire(blocking=False):
+                    self._send_json({"error": "A file picker dialog is already open."}, code=409)
+                    return
                 try:
-                    paths = _native_browse_files()
+                    paths = _run_tk_picker_subprocess("files", "Select Audio or Video Recordings")
                     self._send_json({"files": [_describe_file_item(p) for p in paths]})
                 except Exception as e:
-                    self._send_json({"files": [], "error": str(e)})
+                    self._send_json({"error": str(e)}, code=500)
+                finally:
+                    picker_lock.release()
             elif self.path == "/api/browse-folder":
+                if not picker_lock.acquire(blocking=False):
+                    self._send_json({"error": "A folder picker dialog is already open."}, code=409)
+                    return
                 try:
-                    folder = _native_browse_folder("Select Folder Containing Audio or Video Recordings")
-                    files = resolve_audio_inputs([folder], recursive=True) if folder else []
+                    folders = _run_tk_picker_subprocess("folder", "Select Folder Containing Audio or Video Recordings")
+                    files = resolve_audio_inputs(folders, recursive=True) if folders else []
                     self._send_json({"files": [_describe_file_item(p) for p in files]})
                 except Exception as e:
-                    self._send_json({"files": [], "error": str(e)})
+                    self._send_json({"error": str(e)}, code=500)
+                finally:
+                    picker_lock.release()
             elif self.path == "/api/browse-output-dir":
+                if not picker_lock.acquire(blocking=False):
+                    self._send_json({"error": "A folder picker dialog is already open."}, code=409)
+                    return
                 try:
-                    folder = _native_browse_folder("Select Output Folder for Transcripts & Reports")
-                    self._send_json({"path": folder})
+                    folders = _run_tk_picker_subprocess("folder", "Select Output Folder for Transcripts & Reports")
+                    self._send_json({"path": folders[0] if folders else ""})
                 except Exception as e:
-                    self._send_json({"path": "", "error": str(e)})
+                    self._send_json({"error": str(e)}, code=500)
+                finally:
+                    picker_lock.release()
             elif self.path == "/api/resolve-path":
-                req = self._read_json()
-                raw_p = (req.get("path") or "").strip()
-                files = resolve_audio_inputs([raw_p], recursive=True) if raw_p else []
-                self._send_json({"files": [_describe_file_item(p) for p in files]})
-            elif self.path == "/api/open-path":
-                req = self._read_json()
+                req, err = self._read_json()
+                if err is not None or req is None:
+                    self._send_json({"error": err or "Invalid request"}, code=400)
+                    return
+                raw_p = str(req.get("path") or "").strip()
+                if not raw_p:
+                    self._send_json({"files": []})
+                    return
                 try:
-                    _open_path_in_os(req.get("path", ""))
+                    files = resolve_audio_inputs([raw_p], recursive=True)
+                    self._send_json({"files": [_describe_file_item(p) for p in files]})
+                except Exception as e:
+                    self._send_json({"error": str(e)}, code=400)
+            elif self.path == "/api/open-path":
+                req, err = self._read_json()
+                if err is not None or req is None:
+                    self._send_json({"error": err or "Invalid request"}, code=400)
+                    return
+                raw_p = str(req.get("path") or "").strip()
+                if not raw_p:
+                    self._send_json({"error": "Missing path"}, code=400)
+                    return
+                canon_p = os.path.realpath(raw_p)
+                with lock:
+                    is_allowed = canon_p in allowed_open_paths
+                if not is_allowed:
+                    self._send_json({"error": "Forbidden: path is not a deliverable generated in this session"}, code=403)
+                    return
+                try:
+                    _open_path_in_os(canon_p)
                     self._send_json({"ok": True})
                 except Exception as e:
-                    self._send_json({"ok": False, "error": str(e)}, code=400)
+                    self._send_json({"error": str(e)}, code=400)
             elif self.path == "/api/read-file":
-                req = self._read_json()
-                p = os.path.abspath(req.get("path", ""))
+                req, err = self._read_json()
+                if err is not None or req is None:
+                    self._send_json({"error": err or "Invalid request"}, code=400)
+                    return
+                raw_p = str(req.get("path") or "").strip()
+                if not raw_p:
+                    self._send_json({"error": "Missing path"}, code=400)
+                    return
+                canon_p = os.path.realpath(raw_p)
+                with lock:
+                    is_allowed = canon_p in allowed_read_paths
+                if not is_allowed:
+                    self._send_json({"error": "Forbidden: path is not a readable transcript generated in this session"}, code=403)
+                    return
                 try:
-                    with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    with open(canon_p, "r", encoding="utf-8", errors="replace") as f:
                         content = f.read(500_000)
                     self._send_json({"content": content})
                 except Exception as e:
-                    self._send_json({"content": f"Error reading file: {e}"}, code=400)
+                    self._send_json({"error": f"Error reading file: {e}"}, code=400)
             elif self.path == "/api/clear-log":
                 with lock:
                     state["logs"] = []
                 self._send_json({"ok": True})
             elif self.path == "/api/run":
-                cfg = self._read_json()
+                cfg, err = self._read_json()
+                if err is not None or cfg is None:
+                    self._send_json({"error": err or "Invalid request"}, code=400)
+                    return
+                inputs = cfg.get("inputs")
+                if not isinstance(inputs, list) or not inputs or not all(isinstance(x, str) and x.strip() for x in inputs):
+                    self._send_json({"error": "'inputs' must be a non-empty list of file or folder paths."}, code=400)
+                    return
+
                 with lock:
                     if state["running"]:
                         self._send_json({"error": "A transcription job is already running."}, code=409)
@@ -1151,15 +1326,15 @@ def launch_web_gui(
                 def _worker():
                     try:
                         engine = TranscriberEngine(
-                            model_size=cfg.get("model_size", "base.en"),
-                            device=cfg.get("device", "auto"),
-                            compute_type=cfg.get("compute_type", "auto"),
+                            model_size=str(cfg.get("model_size", "base.en")),
+                            device=str(cfg.get("device", "auto")),
+                            compute_type=str(cfg.get("compute_type", "auto")),
                             cpu_threads=cfg.get("cpu_threads"),
                             num_workers=cfg.get("num_workers"),
                             batch_size=cfg.get("batch_size"),
                             enhance_speech=bool(cfg.get("enhance_speech", True)),
                             mix_all_audio_streams=bool(cfg.get("mix_all_audio_streams", False)),
-                            initial_prompt=cfg.get("initial_prompt") or DEFAULT_INITIAL_PROMPT,
+                            initial_prompt=str(cfg.get("initial_prompt") or DEFAULT_INITIAL_PROMPT),
                             log_fn=_log,
                         )
 
@@ -1170,8 +1345,8 @@ def launch_web_gui(
                                 state["status"] = f"Transcribing file {f_idx}/{tot} ({pct:.1f}%)"
 
                         summary = engine.transcribe_batch(
-                            inputs=cfg["inputs"],
-                            output_dir=cfg.get("output_dir"),
+                            inputs=inputs,
+                            output_dir=cfg.get("output_dir") or None,
                             recursive=True,
                             skip_existing=bool(cfg.get("skip_existing", False)),
                             generate_docx=bool(cfg.get("generate_docx", True)),
@@ -1182,8 +1357,12 @@ def launch_web_gui(
 
                         from .postprocess import sec_to_hms
 
-                        formatted_results = [
-                            {
+                        formatted_results = []
+                        new_read: Set[str] = set()
+                        new_open: Set[str] = set()
+                        for r in summary.results:
+                            out_dir_p = os.path.dirname(r.transcript_txt_path)
+                            formatted_results.append({
                                 "name": os.path.basename(r.audio_path),
                                 "duration_hms": sec_to_hms(r.timings.audio_duration_sec),
                                 "wall_sec": r.timings.total_wall_sec,
@@ -1193,12 +1372,21 @@ def launch_web_gui(
                                 "docx_path": r.docx_path,
                                 "srt_path": r.srt_path,
                                 "json_path": r.json_path,
-                                "output_dir": os.path.dirname(r.transcript_txt_path),
-                            }
-                            for r in summary.results
-                        ]
+                                "output_dir": out_dir_p,
+                            })
+                            for text_p in (r.transcript_txt_path, r.srt_path, r.json_path):
+                                if text_p and os.path.exists(text_p):
+                                    rp = os.path.realpath(text_p)
+                                    new_read.add(rp)
+                                    new_open.add(rp)
+                            if r.docx_path and os.path.exists(r.docx_path):
+                                new_open.add(os.path.realpath(r.docx_path))
+                            if out_dir_p and os.path.isdir(out_dir_p):
+                                new_open.add(os.path.realpath(out_dir_p))
 
                         with lock:
+                            allowed_read_paths.update(new_read)
+                            allowed_open_paths.update(new_open)
                             state["results"] = formatted_results
                             state["cached_models"] = _detect_cached_models()
                             if len(formatted_results) == 0:
@@ -1217,18 +1405,35 @@ def launch_web_gui(
                 threading.Thread(target=_worker, daemon=True).start()
                 self._send_json({"ok": True})
             else:
-                self.send_error(404)
+                self._send_json({"error": "Not found"}, code=404)
 
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+    actual_port = int(server.server_port)
+    server_port_ref[0] = actual_port
+    return server, actual_port, session_token
+
+
+def launch_web_gui(
+    port: int = 8765,
+    initial_files: Optional[List[str]] = None,
+    open_browser: bool = True,
+):
+    server, actual_port, _ = create_web_server(port=port, initial_files=initial_files)
     url = f"http://127.0.0.1:{actual_port}"
     print(f"    [OK] Audio Data Transcription Web App running at: {url}", flush=True)
     print("         Keep this console window open while using the app. Press Ctrl+C to stop.", flush=True)
     if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
-    server = ThreadingHTTPServer(("127.0.0.1", actual_port), Handler)
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down Audio Data Transcription Web App.")
+    finally:
+        server.server_close()
 
 
 # ==============================================================================
@@ -1266,10 +1471,23 @@ def launch_desktop_gui(initial_files: Optional[List[str]] = None):
     btn_row = ttk.Frame(root, padding=(10, 4))
     btn_row.pack(fill=tk.X)
 
+    ext_glob = " ".join(f"*{ext}" for ext in SUPPORTED_MEDIA_EXTENSIONS)
+
     def _add():
-        for p in _native_browse_files():
-            if p not in listbox.get(0, tk.END):
-                listbox.insert(tk.END, p)
+        paths = filedialog.askopenfilenames(
+            parent=root,
+            title="Select Audio or Video Recordings",
+            filetypes=[
+                ("Audio & Video Media", ext_glob),
+                ("All Files", "*.*"),
+            ],
+        )
+        existing = set(listbox.get(0, tk.END))
+        for p in paths:
+            ap = os.path.abspath(p)
+            if ap not in existing:
+                listbox.insert(tk.END, ap)
+                existing.add(ap)
 
     ttk.Button(btn_row, text="Add Media Files...", command=_add).pack(side=tk.LEFT, padx=(0, 6))
     ttk.Button(btn_row, text="Clear", command=lambda: listbox.delete(0, tk.END)).pack(side=tk.LEFT)

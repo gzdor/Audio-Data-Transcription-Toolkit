@@ -145,6 +145,88 @@ class TestAudioTranscriberToolkit(unittest.TestCase):
         engine = TranscriberEngine(model_size="base.en", device="cpu", compute_type="int8")
         self.assertIsNotNone(engine.hardware)
 
+    def test_web_app_security_hardening(self):
+        import http.client
+        import json
+        import threading
+        from audio_transcriber.gui import create_web_server
+
+        server, port, token = create_web_server(port=0)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. GET / succeeds with valid Host and embeds token
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/")
+            r = conn.getresponse()
+            body = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            self.assertIn(token, body)
+
+            # 2. DNS rebinding (invalid Host header) rejected with 403
+            conn.request("GET", "/", headers={"Host": "evil.example.com"})
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+
+            # 3. Missing CSRF token on /api/status rejected with 403
+            conn.request("GET", "/api/status")
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+
+            # 4. Valid CSRF token on /api/info returns 200
+            conn.request("GET", "/api/info", headers={"X-ADTT-Token": token})
+            r = conn.getresponse()
+            info = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200)
+            self.assertEqual(len(info["models"]), 5)
+
+            # 5. Arbitrary file read & open blocked by allowlist with 403
+            conn.request(
+                "POST",
+                "/api/read-file",
+                body=json.dumps({"path": __file__}),
+                headers={"X-ADTT-Token": token, "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+
+            conn.request(
+                "POST",
+                "/api/open-path",
+                body=json.dumps({"path": __file__}),
+                headers={"X-ADTT-Token": token, "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+
+            # 6. Malformed JSON & missing inputs return 400
+            conn.request(
+                "POST",
+                "/api/run",
+                body="{bad-json",
+                headers={"X-ADTT-Token": token, "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 400)
+
+            conn.request(
+                "POST",
+                "/api/run",
+                body=json.dumps({"inputs": []}),
+                headers={"X-ADTT-Token": token, "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
