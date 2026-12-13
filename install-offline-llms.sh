@@ -2,7 +2,7 @@
 set -e
 
 echo "========================================================================"
-echo "  Audio Data Transcription Toolkit - 100% Offline LLM Installer"
+echo "  LocalScribe - 100% Offline LLM Installer"
 echo "  Models: qwen2.5:3b, qwen2.5:7b, llama3.2:3b (via local Ollama)"
 echo "========================================================================"
 

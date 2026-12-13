@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Command-line interface for the Audio Data Transcription Toolkit: scalable
+Command-line interface for the LocalScribe: scalable
 multi-recording audio/video transcription (.wav, .mp3, .mp4, etc.), hardware probing
 (CPU / NVIDIA CUDA / AMD ROCm & DirectML), speech enhancement, conversation report
 (.docx) generation, and GUI launching.

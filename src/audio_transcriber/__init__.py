@@ -79,4 +79,4 @@ __all__ = [
     "probe_local_llm_backends",
     "build_manual_prompt_markdown",
 ]
-__version__ = "2.3.0"
+__version__ = "3.0.0"

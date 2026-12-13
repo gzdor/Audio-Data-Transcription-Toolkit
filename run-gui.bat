@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Audio Data Transcription Toolkit
+title LocalScribe
 chcp 65001 >nul 2>&1
 mode con: cols=96 lines=40
 color 0B
@@ -80,7 +80,7 @@ if errorlevel 1 (
 )
 echo     [OK] ASR ^& Executive Summary Report (.docx) engines online.
 echo.
-echo     [OK] Launching Audio Data Transcription Toolkit GUI ...
+echo     [OK] Launching LocalScribe GUI ...
 echo.
 
 %PYTHON_CMD% "%~dp0gui.py" %*

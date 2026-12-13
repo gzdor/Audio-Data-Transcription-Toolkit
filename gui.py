@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Root entry-point launcher for the Audio Data Transcription Toolkit GUI.
+Root entry-point launcher for the LocalScribe GUI.
 Allows running `python gui.py` directly after unzipping the repository without
 requiring `pip install -e .`.
 """

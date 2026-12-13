@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Modern Local Web Application & Desktop GUI for the Audio Data Transcription Toolkit.
+Modern Local Web Application & Desktop GUI for the LocalScribe.
 
 Default mode launches a sleek, zero-dependency Local Web Application in your browser
 (`http://127.0.0.1:8765`) with:
@@ -201,7 +201,7 @@ WEB_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Audio Data Transcription Toolkit</title>
+<title>LocalScribe: Private Local AI Transcription</title>
 <style>
   :root {
     --bg: #090e1a;
@@ -510,8 +510,8 @@ WEB_HTML = r"""<!DOCTYPE html>
       </svg>
     </div>
     <div>
-      <h1>Audio Data Transcription Toolkit</h1>
-      <p>Local Whisper ASR • Multi-Format Audio/Video • Executive Summary (.docx) Generator</p>
+      <h1>LocalScribe</h1>
+      <p>Private faster-whisper transcription • Your audio never leaves this machine • Word Executive Summaries</p>
     </div>
   </div>
   <div class="nav-pills">
@@ -1616,7 +1616,7 @@ def launch_desktop_gui(initial_files: Optional[List[str]] = None):
 
     hw = detect_hardware_profile()
     root = tk.Tk()
-    root.title("Audio Data Transcription Toolkit (Classic Desktop)")
+    root.title("LocalScribe (Classic Desktop)")
     root.geometry("1040x760")
 
     style = ttk.Style(root)
@@ -1627,7 +1627,7 @@ def launch_desktop_gui(initial_files: Optional[List[str]] = None):
 
     ttk.Label(
         root,
-        text="Audio Data Transcription Toolkit — Classic Desktop Mode",
+        text="LocalScribe — Classic Desktop Mode",
         font=("Segoe UI", 14, "bold"),
         padding=10,
     ).pack(anchor=tk.W)

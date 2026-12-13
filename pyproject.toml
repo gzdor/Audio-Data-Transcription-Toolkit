@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "audio-data-transcription-toolkit"
-version = "2.3.0"
-description = "A tool for making audio transcriptions and report summaries off audio recordings from audio (.wav, .mp3, .mp4, etc.) recordings"
+version = "3.0.0"
+description = "LocalScribe: private, local AI transcription and Word executive-summary reports powered by faster-whisper and local LLMs. No cloud, no uploads."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 authors = [
-    { name = "Audio Data Transcription Toolkit Contributors" }
+    { name = "Greg Zdor (gzdor)" }
 ]
 keywords = [
     "audio-transcription",
@@ -26,6 +26,13 @@ keywords = [
     "cuda",
     "rocm",
     "directml",
+    "localscribe",
+    "local-first",
+    "offline",
+    "privacy",
+    "self-hosted",
+    "meeting-notes",
+    "ollama",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",

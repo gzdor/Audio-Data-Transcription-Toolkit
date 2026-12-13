@@ -4,7 +4,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 echo "========================================================================"
-echo "  Audio Data Transcription Toolkit (.wav, .mp3, .mp4, etc.)"
+echo "  LocalScribe (.wav, .mp3, .mp4, etc.)"
 echo "========================================================================"
 
 PYTHON_BIN="python3"
@@ -34,5 +34,5 @@ if ! "$PYTHON_BIN" -c "import faster_whisper, docx, av, numpy, lxml" >/dev/null 
     esac
 fi
 
-echo "[OK] Launching Audio Data Transcription Toolkit GUI..."
+echo "[OK] Launching LocalScribe GUI..."
 exec "$PYTHON_BIN" "$SCRIPT_DIR/gui.py" "$@"

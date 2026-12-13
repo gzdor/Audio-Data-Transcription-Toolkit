@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Root entry-point launcher for the Audio Data Transcription Toolkit CLI.
+Root entry-point launcher for the LocalScribe CLI.
 Allows running `python main.py <audio_or_video_files>` directly after unzipping
 the repository without requiring `pip install -e .`.
 """

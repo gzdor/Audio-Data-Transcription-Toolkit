@@ -6,7 +6,7 @@ color 0B
 
 echo.
 echo  ========================================================================
-echo    Audio Data Transcription Toolkit - 100%% Offline LLM Installer
+echo    LocalScribe - 100%% Offline LLM Installer
 echo    Installs Portable Ollama (no admin) + qwen2.5:3b, qwen2.5:7b, llama3.2:3b
 echo  ========================================================================
 echo.

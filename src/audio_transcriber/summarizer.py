@@ -518,7 +518,7 @@ def build_manual_prompt_markdown(
     return (
         f"# Executive Summary Synthesis Prompt — {audio_filename}\n\n"
         "> **Tip:** To generate Executive Summary `.docx` reports automatically 100% offline inside "
-        "Audio Data Transcription Toolkit, install [Ollama](https://ollama.com) and run one of:\n"
+        "LocalScribe, install [Ollama](https://ollama.com) and run one of:\n"
         "> - `ollama pull qwen2.5:7b` (Best quality)\n"
         "> - `ollama pull qwen2.5:3b` (Fast CPU laptop default)\n"
         "> - `ollama pull llama3.2:3b` (Lightweight Meta alternative)\n\n"
