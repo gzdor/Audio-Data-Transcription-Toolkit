@@ -1595,14 +1595,14 @@ def launch_web_gui(
 ):
     server, actual_port, _ = create_web_server(port=port, initial_files=initial_files)
     url = f"http://127.0.0.1:{actual_port}"
-    print(f"    [OK] Audio Data Transcription Web App running at: {url}", flush=True)
+    print(f"    [OK] LocalScribe Web App running at: {url}", flush=True)
     print("         Keep this console window open while using the app. Press Ctrl+C to stop.", flush=True)
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down Audio Data Transcription Web App.")
+        print("\nShutting down LocalScribe Web App.")
     finally:
         server.server_close()
 
